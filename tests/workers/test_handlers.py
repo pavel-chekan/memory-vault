@@ -7,12 +7,15 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from memory_vault.content import normalize
+from memory_vault.models.knowledge_item import KnowledgeItem
 from memory_vault.models.outbox_event import OutboxEvent, OutboxEventStatus
 from memory_vault.models.saved_message import SavedMessage
 from memory_vault.models.user import User
+from memory_vault.repositories.knowledge_items import KnowledgeItemRepository
 from memory_vault.repositories.saved_messages import SavedMessageRepository
 from memory_vault.schemas.messages import TelegramMessageCreate
 from memory_vault.schemas.users import TelegramUserCreate
@@ -112,6 +115,22 @@ class HandlerHarness:
 
         return message
 
+    async def knowledge_item_for(self, message_id: uuid.UUID) -> KnowledgeItem | None:
+        async with self.session_factory() as session:
+            return await session.scalar(
+                select(KnowledgeItem).where(KnowledgeItem.source_id == message_id)
+            )
+
+    async def count_knowledge_items(self, message_id: uuid.UUID) -> int:
+        async with self.session_factory() as session:
+            total = await session.scalar(
+                select(func.count())
+                .select_from(KnowledgeItem)
+                .where(KnowledgeItem.source_id == message_id)
+            )
+
+        return int(total or 0)
+
     async def event_for(self, aggregate_id: uuid.UUID) -> OutboxEvent:
         async with self.session_factory() as session:
             event = await session.scalar(
@@ -132,6 +151,9 @@ class HandlerHarness:
                 await session.execute(delete(OutboxEvent).where(OutboxEvent.id.in_(self.event_ids)))
 
             if self.message_ids:
+                await session.execute(
+                    delete(KnowledgeItem).where(KnowledgeItem.source_id.in_(self.message_ids))
+                )
                 await session.execute(
                     delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(self.message_ids))
                 )
@@ -187,7 +209,7 @@ async def test_registry_registers_message_received_handler(
     assert callable(registry[MESSAGE_RECEIVED_EVENT_TYPE])
 
 
-async def test_worker_processes_saved_message_and_logs_text(
+async def test_worker_processes_saved_message_and_creates_item(
     handlers: HandlerHarness,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -200,12 +222,19 @@ async def test_worker_processes_saved_message_and_logs_text(
     processed = await asyncio.wait_for(worker.run_once(), timeout=5)
 
     stored = await handlers.get(event.id)
+    item = await handlers.knowledge_item_for(message.id)
 
     assert processed >= 1
     assert stored is not None
     assert stored.status == OutboxEventStatus.PROCESSED
     assert stored.processed_at is not None
     assert stored.last_error is None
+
+    assert item is not None
+    normalized = normalize(message.text)
+    assert item.content == normalized.content
+    assert item.content_hash == normalized.content_hash
+    assert await handlers.count_knowledge_items(message.id) == 1
 
     # Scope the assertion to this message's own log records: a batch_size=10
     # worker may claim unrelated due events, so the total record count is not
@@ -217,7 +246,7 @@ async def test_worker_processes_saved_message_and_logs_text(
     ]
 
     assert len(records) == 1
-    assert f"text={'remember the milk'!r}" in records[0].getMessage()
+    assert "Created knowledge item" in records[0].getMessage()
 
 
 async def test_handler_invocation_is_idempotent(
@@ -234,11 +263,15 @@ async def test_handler_invocation_is_idempotent(
 
     records = [record for record in caplog.records if record.name == HANDLER_LOGGER]
     stored = await handlers.get(event.id)
-
     assert len(records) == 2
     assert stored is not None
     # The handler must not mutate the event; the worker owns completion.
     assert stored.status == OutboxEventStatus.PENDING
+    assert await handlers.count_knowledge_items(message.id) == 1
+
+    first, second = records[0].getMessage(), records[1].getMessage()
+    assert "Created knowledge item" in first
+    assert "already exists" in second
 
 
 async def test_missing_saved_message_is_logged_and_completed(
@@ -366,3 +399,90 @@ async def test_handler_propagates_cancellation(
 
     with pytest.raises(asyncio.CancelledError):
         await handler(event)
+
+
+async def test_empty_message_is_processed_without_item(
+    handlers: HandlerHarness,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=HANDLER_LOGGER)
+    message = await handlers.save_message(text="   ")
+    event = await handlers.event_for(message.id)
+
+    worker = _worker(handlers, create_outbox_handlers(handlers.session_factory))
+
+    processed = await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    stored = await handlers.get(event.id)
+
+    assert processed >= 1
+    assert stored is not None
+    assert stored.status == OutboxEventStatus.PROCESSED
+    assert await handlers.count_knowledge_items(message.id) == 0
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == HANDLER_LOGGER and str(message.id) in record.getMessage()
+    ]
+
+    assert any("empty content" in record.getMessage() for record in records)
+    assert all(record.levelno != logging.WARNING for record in records)
+
+
+async def test_handler_database_failure_marks_event_failed(
+    handlers: HandlerHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    message = await handlers.save_message(text="remember the milk")
+    event = await handlers.event_for(message.id)
+
+    original_create = KnowledgeItemRepository.create_if_absent
+
+    async def failing_create(self: KnowledgeItemRepository, **kwargs: Any) -> KnowledgeItem | None:
+        await original_create(self, **kwargs)
+        raise RuntimeError("knowledge insert failed")
+
+    monkeypatch.setattr(KnowledgeItemRepository, "create_if_absent", failing_create)
+
+    worker = _worker(
+        handlers,
+        create_outbox_handlers(handlers.session_factory),
+        max_attempts=1,
+    )
+
+    processed = await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    stored = await handlers.get(event.id)
+
+    assert processed >= 1
+    assert stored is not None
+    assert stored.status == OutboxEventStatus.FAILED
+    assert stored.last_error is not None
+    assert "knowledge insert failed" in stored.last_error
+    assert await handlers.count_knowledge_items(message.id) == 0
+
+
+async def test_two_events_for_one_message_create_one_item(
+    handlers: HandlerHarness,
+) -> None:
+    message = await handlers.save_message(text="twice")
+    event = await handlers.event_for(message.id)
+    second_event = await handlers.create_event(
+        aggregate_id=message.id,
+        payload={"saved_message_id": str(message.id)},
+    )
+
+    worker = _worker(handlers, create_outbox_handlers(handlers.session_factory))
+
+    processed = await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    first = await handlers.get(event.id)
+    second = await handlers.get(second_event.id)
+
+    assert processed >= 2
+    assert first is not None
+    assert first.status == OutboxEventStatus.PROCESSED
+    assert second is not None
+    assert second.status == OutboxEventStatus.PROCESSED
+    assert await handlers.count_knowledge_items(message.id) == 1
