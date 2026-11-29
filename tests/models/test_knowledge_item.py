@@ -4,6 +4,7 @@ import re
 import uuid
 from datetime import UTC, datetime
 
+import asyncpg
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import delete, func, select
@@ -134,6 +135,15 @@ def _known_pairs() -> tuple[int, int, int]:
     return 8_000_001, 8_001_001, -100_800_001
 
 
+_unique_user_counter = 8_100_000
+
+
+def _unique_user_id() -> int:
+    global _unique_user_counter
+    _unique_user_counter += 1
+    return _unique_user_counter
+
+
 async def test_all_fields_persist_and_round_trip(
     session_factory: SessionFactory,
 ) -> None:
@@ -185,10 +195,9 @@ async def test_all_fields_persist_and_round_trip(
     assert stored.updated_at.tzinfo is not None
 
 
-async def test_defaults_applied_when_status_and_source_type_omitted(
+async def test_status_default_applies_when_status_omitted(
     session_factory: SessionFactory,
 ) -> None:
-    telegram_user_id, telegram_update_id, _ = _known_pairs()
     telegram_user_id = 8_000_002
     telegram_update_id = 8_001_002
     user = await _register_user(session_factory, telegram_user_id)
@@ -207,6 +216,7 @@ async def test_defaults_applied_when_status_and_source_type_omitted(
         session_factory,
         KnowledgeItem(
             user_id=user.id,
+            source_type=KnowledgeSourceType.TELEGRAM_MESSAGE,
             source_id=source.id,
             title="defaults title",
             content="defaults content",
@@ -220,6 +230,26 @@ async def test_defaults_applied_when_status_and_source_type_omitted(
     assert stored is not None
     assert stored.status == KnowledgeItemStatus.PENDING
     assert stored.source_type == KnowledgeSourceType.TELEGRAM_MESSAGE
+
+
+async def test_omitting_source_type_is_rejected(
+    session_factory: SessionFactory,
+) -> None:
+    user = await _register_user(session_factory, 8_000_002)
+
+    async with session_factory() as session:
+        session.add(
+            KnowledgeItem(
+                user_id=user.id,
+                source_id=uuid.uuid4(),
+                title="source type missing",
+                content="source type missing content",
+                content_hash=_hash("source type missing content"),
+            )
+        )
+
+        with pytest.raises(IntegrityError):
+            await session.commit()
 
 
 async def test_content_hash_round_trips_as_sha256_hexdigest(
@@ -381,13 +411,17 @@ async def test_concurrent_duplicate_source_inserts_single_row(
             await session.commit()
 
 
-async def test_unique_constraint_covers_source_type_and_source_id(
+async def test_unique_constraint_covers_user_id_source_type_and_source_id(
     session_factory: SessionFactory,
 ) -> None:
     table = KnowledgeItem.__table__
 
     constraint = next(
-        (c for c in table.constraints if c.name == "uq_knowledge_items_source_type_source_id"),
+        (
+            c
+            for c in table.constraints
+            if c.name == "uq_knowledge_items_user_id_source_type_source_id"
+        ),
         None,
     )
 
@@ -397,27 +431,109 @@ async def test_unique_constraint_covers_source_type_and_source_id(
     columns = constraint.columns
     column_names = [column.name for column in columns]
 
-    assert column_names == ["source_type", "source_id"]
+    assert column_names == ["user_id", "source_type", "source_id"]
 
 
-async def test_unknown_source_id_is_rejected(
+async def test_same_user_and_source_conflicts_different_user_does_not(
     session_factory: SessionFactory,
 ) -> None:
-    user = await _register_user(session_factory, 8_000_007)
+    user_a = await _register_user(session_factory, _unique_user_id())
+    user_b = await _register_user(session_factory, _unique_user_id())
 
+    source_id = uuid.uuid4()
+
+    await _insert_knowledge_item(
+        session_factory,
+        _knowledge_item(
+            user_id=user_a.id,
+            source_id=source_id,
+            title="user a",
+            content="user a content",
+            content_hash=_hash("user a content"),
+        ),
+    )
+
+    # Same user + source conflicts
     async with session_factory() as session:
         session.add(
             _knowledge_item(
-                user_id=user.id,
-                source_id=uuid.uuid4(),
-                title="unknown source",
-                content="unknown source content",
-                content_hash=_hash("unknown source content"),
+                user_id=user_a.id,
+                source_id=source_id,
+                title="user a duplicate",
+                content="user a duplicate content",
+                content_hash=_hash("user a duplicate content"),
             )
         )
 
         with pytest.raises(IntegrityError):
             await session.commit()
+
+    # Different user + same (source_type, source_id) is allowed
+    await _insert_knowledge_item(
+        session_factory,
+        _knowledge_item(
+            user_id=user_b.id,
+            source_id=source_id,
+            title="user b",
+            content="user b content",
+            content_hash=_hash("user b content"),
+        ),
+    )
+
+    async with session_factory() as session:
+        count = await session.scalar(
+            select(func.count())
+            .select_from(KnowledgeItem)
+            .where(KnowledgeItem.source_id == source_id)
+        )
+
+    assert int(count or 0) == 2
+
+
+@pytest.mark.parametrize("source_type", list(KnowledgeSourceType))
+async def test_every_source_type_is_accepted(
+    session_factory: SessionFactory,
+    source_type: KnowledgeSourceType,
+) -> None:
+    user = await _register_user(session_factory, _unique_user_id())
+
+    item = await _insert_knowledge_item(
+        session_factory,
+        _knowledge_item(
+            user_id=user.id,
+            source_id=uuid.uuid4(),
+            title=f"{source_type.value} title",
+            content=f"{source_type.value} content",
+            content_hash=_hash(f"{source_type.value} content"),
+            source_type=source_type,
+        ),
+    )
+
+    assert item.source_type == source_type
+
+
+async def test_unknown_source_id_is_accepted_as_soft_reference(
+    session_factory: SessionFactory,
+) -> None:
+    user = await _register_user(session_factory, 8_000_007)
+
+    unknown_source_id = uuid.uuid4()
+    item = await _insert_knowledge_item(
+        session_factory,
+        _knowledge_item(
+            user_id=user.id,
+            source_id=unknown_source_id,
+            title="unknown source",
+            content="unknown source content",
+            content_hash=_hash("unknown source content"),
+        ),
+    )
+
+    async with session_factory() as session:
+        stored = await session.get(KnowledgeItem, item.id)
+
+    assert stored is not None
+    assert stored.source_id == unknown_source_id
 
 
 async def test_unknown_user_id_is_rejected(
@@ -451,7 +567,7 @@ async def test_unknown_user_id_is_rejected(
     assert await _count_knowledge_items(session_factory, source_id=source.id) == 0
 
 
-async def test_deleting_saved_message_cascades_knowledge_items(
+async def test_deleting_saved_message_keeps_knowledge_item(
     session_factory: SessionFactory,
 ) -> None:
     user = await _register_user(session_factory, 8_000_008)
@@ -465,7 +581,7 @@ async def test_deleting_saved_message_cascades_knowledge_items(
         ),
     )
 
-    await _insert_knowledge_item(
+    item = await _insert_knowledge_item(
         session_factory,
         _knowledge_item(
             user_id=user.id,
@@ -484,7 +600,12 @@ async def test_deleting_saved_message_cascades_knowledge_items(
         await session.delete(stored_source)
         await session.commit()
 
-    assert await _count_knowledge_items(session_factory, source_id=source.id) == 0
+    assert await _count_knowledge_items(session_factory, source_id=source.id) == 1
+
+    async with session_factory() as session:
+        stored = await session.get(KnowledgeItem, item.id)
+
+    assert stored is not None
 
 
 async def test_deleting_user_cascades_knowledge_items(
@@ -586,6 +707,7 @@ async def test_content_is_required(
         session.add(
             KnowledgeItem(
                 user_id=user.id,
+                source_type=KnowledgeSourceType.TELEGRAM_MESSAGE,
                 source_id=source.id,
                 title="content missing title",
                 content=None,  # type: ignore[arg-type]
@@ -683,15 +805,35 @@ async def test_server_defaults_apply_on_raw_insert(
     item_id = uuid.uuid4()
 
     async with session_factory() as session:
+        with pytest.raises(IntegrityError):
+            await session.execute(
+                sa.text(
+                    "INSERT INTO knowledge_items (id, user_id, source_id, content, "
+                    "content_hash) VALUES (:id, :user_id, :source_id, :content, "
+                    ":content_hash)"
+                ),
+                {
+                    "id": str(item_id),
+                    "user_id": str(user.id),
+                    "source_id": str(source.id),
+                    "content": "server defaults content",
+                    "content_hash": _hash("server defaults content"),
+                },
+            )
+
+        await session.rollback()
+
+    async with session_factory() as session:
         await session.execute(
             sa.text(
-                "INSERT INTO knowledge_items (id, user_id, source_id, content, "
-                "content_hash) VALUES (:id, :user_id, :source_id, :content, "
+                "INSERT INTO knowledge_items (id, user_id, source_type, source_id, content, "
+                "content_hash) VALUES (:id, :user_id, :source_type, :source_id, :content, "
                 ":content_hash)"
             ),
             {
                 "id": str(item_id),
                 "user_id": str(user.id),
+                "source_type": "TELEGRAM_MESSAGE",
                 "source_id": str(source.id),
                 "content": "server defaults content",
                 "content_hash": _hash("server defaults content"),
@@ -709,3 +851,75 @@ async def test_server_defaults_apply_on_raw_insert(
         assert row.source_type == "TELEGRAM_MESSAGE"
 
         await session.rollback()
+
+
+async def test_oversized_content_hash_is_rejected(
+    session_factory: SessionFactory,
+) -> None:
+    user = await _register_user(session_factory, _unique_user_id())
+    source_id = uuid.uuid4()
+
+    try:
+        async with session_factory() as session:
+            session.add(
+                _knowledge_item(
+                    user_id=user.id,
+                    source_id=source_id,
+                    title="oversized hash title",
+                    content="oversized hash content",
+                    content_hash="x" * 65,
+                )
+            )
+            with pytest.raises(sa.exc.DBAPIError) as exc_info:
+                await session.commit()
+
+        assert getattr(exc_info.value.orig, "sqlstate", None) == "22001" or isinstance(
+            exc_info.value.orig, asyncpg.exceptions.StringDataRightTruncationError
+        )
+        assert await _count_knowledge_items(session_factory, source_id=source_id) == 0
+    finally:
+        async with session_factory() as session:
+            await session.execute(delete(KnowledgeItem).where(KnowledgeItem.source_id == source_id))
+            await session.execute(delete(User).where(User.id == user.id))
+            await session.commit()
+
+
+async def test_same_user_same_source_different_source_type_creates_two_rows(
+    session_factory: SessionFactory,
+) -> None:
+    user = await _register_user(session_factory, _unique_user_id())
+    source_id = uuid.uuid4()
+
+    try:
+        async with session_factory() as session:
+            item_url = _knowledge_item(
+                user_id=user.id,
+                source_id=source_id,
+                title="url title",
+                content="url content",
+                content_hash=_hash("url content"),
+                source_type=KnowledgeSourceType.URL,
+            )
+            item_pdf = _knowledge_item(
+                user_id=user.id,
+                source_id=source_id,
+                title="pdf title",
+                content="pdf content",
+                content_hash=_hash("pdf content"),
+                source_type=KnowledgeSourceType.PDF,
+            )
+            session.add_all([item_url, item_pdf])
+            await session.commit()
+            await session.refresh(item_url)
+            await session.refresh(item_pdf)
+
+        assert item_url.id != item_pdf.id
+        assert item_url.source_type == KnowledgeSourceType.URL
+        assert item_pdf.source_type == KnowledgeSourceType.PDF
+
+        assert await _count_knowledge_items(session_factory, source_id=source_id) == 2
+    finally:
+        async with session_factory() as session:
+            await session.execute(delete(KnowledgeItem).where(KnowledgeItem.source_id == source_id))
+            await session.execute(delete(User).where(User.id == user.id))
+            await session.commit()

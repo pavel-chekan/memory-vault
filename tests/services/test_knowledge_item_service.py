@@ -24,8 +24,10 @@ from memory_vault.services.knowledge_items import (
     KnowledgeItemCreationResult,
     KnowledgeItemOutcome,
     KnowledgeItemService,
+    KnowledgeSourceInput,
 )
 from memory_vault.services.saved_messages import SavedMessageService
+from memory_vault.services.users import UserService
 
 SessionFactory = async_sessionmaker[AsyncSession]
 
@@ -250,12 +252,16 @@ async def test_check_then_insert_race_is_resolved_by_conflict(
         original_get = KnowledgeItemRepository.get_by_source
         calls = 0
 
-        async def race_get(self: KnowledgeItemRepository, *, source_type: Any, source_id: Any):
+        async def race_get(
+            self: KnowledgeItemRepository, *, user_id: Any, source_type: Any, source_id: Any
+        ):
             nonlocal calls
             calls += 1
             if calls == 1:
                 return None
-            return await original_get(self, source_type=source_type, source_id=source_id)
+            return await original_get(
+                self, user_id=user_id, source_type=source_type, source_id=source_id
+            )
 
         monkeypatch.setattr(KnowledgeItemRepository, "get_by_source", race_get)
 
@@ -418,3 +424,203 @@ async def test_created_item_is_committed_and_visible_from_another_connection(
         assert await _count_knowledge_items(session_factory, source_id=message.id) == 1
     finally:
         await _cleanup(session_factory, [message])
+
+
+async def _register_bare_user(session_factory: SessionFactory) -> User:
+    data = TelegramUserCreate(
+        telegram_user_id=_unique_telegram_id(),
+        first_name="Bob",
+    )
+
+    async with session_factory() as session:
+        user = await UserService(session).register(data)
+
+    return user
+
+
+async def test_create_from_source_without_telegram_row(session_factory: SessionFactory) -> None:
+    user = await _register_bare_user(session_factory)
+    source_id = uuid.uuid4()
+
+    try:
+        async with session_factory() as session:
+            result = await KnowledgeItemService(session).create_from_source(
+                KnowledgeSourceInput(
+                    user_id=user.id,
+                    source_type=KnowledgeSourceType.URL,
+                    source_id=source_id,
+                    text="some   text",
+                )
+            )
+
+        assert result.outcome is KnowledgeItemOutcome.CREATED
+        assert result.item is not None
+
+        normalized = normalize("some   text")
+
+        async with session_factory() as session:
+            stored = await session.scalar(
+                select(KnowledgeItem).where(KnowledgeItem.source_id == source_id)
+            )
+
+        assert stored is not None
+        assert stored.user_id == user.id
+        assert stored.source_type == KnowledgeSourceType.URL
+        assert stored.source_id == source_id
+        assert stored.content == normalized.content
+        assert stored.content_hash == normalized.content_hash
+        assert stored.status == KnowledgeItemStatus.PENDING
+    finally:
+        async with session_factory() as session:
+            await session.execute(delete(KnowledgeItem).where(KnowledgeItem.source_id == source_id))
+            await session.execute(delete(User).where(User.id == user.id))
+            await session.commit()
+
+
+async def test_create_from_source_is_idempotent(session_factory: SessionFactory) -> None:
+    user = await _register_bare_user(session_factory)
+    source_id = uuid.uuid4()
+
+    source = KnowledgeSourceInput(
+        user_id=user.id,
+        source_type=KnowledgeSourceType.PDF,
+        source_id=source_id,
+        text="idempotent text",
+        title="First title",
+    )
+
+    try:
+        async with session_factory() as session:
+            first = await KnowledgeItemService(session).create_from_source(source)
+        async with session_factory() as session:
+            second = await KnowledgeItemService(session).create_from_source(
+                KnowledgeSourceInput(
+                    user_id=user.id,
+                    source_type=KnowledgeSourceType.PDF,
+                    source_id=source_id,
+                    text="idempotent text",
+                    title="Second title",
+                )
+            )
+
+        assert first.outcome is KnowledgeItemOutcome.CREATED
+        assert first.item is not None
+        assert first.item.title == "First title"
+        assert second.outcome is KnowledgeItemOutcome.ALREADY_EXISTS
+        assert second.item is not None
+        assert second.item.id == first.item.id
+
+        async with session_factory() as session:
+            stored = await session.scalar(
+                select(KnowledgeItem).where(KnowledgeItem.source_id == source_id)
+            )
+
+        assert stored is not None
+        assert stored.title == "First title"
+
+        assert await _count_knowledge_items(session_factory, source_id=source_id) == 1
+    finally:
+        async with session_factory() as session:
+            await session.execute(delete(KnowledgeItem).where(KnowledgeItem.source_id == source_id))
+            await session.execute(delete(User).where(User.id == user.id))
+            await session.commit()
+
+
+async def test_create_from_source_empty_content(session_factory: SessionFactory) -> None:
+    user = await _register_bare_user(session_factory)
+    source_id = uuid.uuid4()
+
+    try:
+        async with session_factory() as session:
+            result = await KnowledgeItemService(session).create_from_source(
+                KnowledgeSourceInput(
+                    user_id=user.id,
+                    source_type=KnowledgeSourceType.AUDIO,
+                    source_id=source_id,
+                    text="   \t\n  ",
+                )
+            )
+
+        assert result.outcome is KnowledgeItemOutcome.EMPTY_CONTENT
+        assert result.item is None
+        assert await _count_knowledge_items(session_factory, source_id=source_id) == 0
+    finally:
+        async with session_factory() as session:
+            await session.execute(delete(KnowledgeItem).where(KnowledgeItem.source_id == source_id))
+            await session.execute(delete(User).where(User.id == user.id))
+            await session.commit()
+
+
+async def test_create_from_source_cross_tenant_allows_same_source(
+    session_factory: SessionFactory,
+) -> None:
+    user_a = await _register_bare_user(session_factory)
+    user_b = await _register_bare_user(session_factory)
+    source_id = uuid.uuid4()
+
+    try:
+        async with session_factory() as session:
+            result_a = await KnowledgeItemService(session).create_from_source(
+                KnowledgeSourceInput(
+                    user_id=user_a.id,
+                    source_type=KnowledgeSourceType.URL,
+                    source_id=source_id,
+                    text="tenant a text",
+                )
+            )
+        async with session_factory() as session:
+            result_b = await KnowledgeItemService(session).create_from_source(
+                KnowledgeSourceInput(
+                    user_id=user_b.id,
+                    source_type=KnowledgeSourceType.URL,
+                    source_id=source_id,
+                    text="tenant b text",
+                )
+            )
+
+        assert result_a.outcome is KnowledgeItemOutcome.CREATED
+        assert result_b.outcome is KnowledgeItemOutcome.CREATED
+        assert result_a.item is not None
+        assert result_b.item is not None
+        assert result_a.item.id != result_b.item.id
+
+        assert await _count_knowledge_items(session_factory, source_id=source_id) == 2
+    finally:
+        async with session_factory() as session:
+            await session.execute(delete(KnowledgeItem).where(KnowledgeItem.source_id == source_id))
+            await session.execute(delete(User).where(User.id.in_([user_a.id, user_b.id])))
+            await session.commit()
+
+
+async def test_create_from_source_with_title_persists_it(session_factory: SessionFactory) -> None:
+    user = await _register_bare_user(session_factory)
+    source_id = uuid.uuid4()
+
+    source = KnowledgeSourceInput(
+        user_id=user.id,
+        source_type=KnowledgeSourceType.URL,
+        source_id=source_id,
+        text="titled content",
+        title="Chapter 1",
+    )
+
+    try:
+        async with session_factory() as session:
+            result = await KnowledgeItemService(session).create_from_source(source)
+
+        assert result.outcome is KnowledgeItemOutcome.CREATED
+        assert result.item is not None
+        assert result.item.title == "Chapter 1"
+
+        async with session_factory() as session:
+            stored = await session.scalar(
+                select(KnowledgeItem).where(KnowledgeItem.source_id == source_id)
+            )
+
+        assert stored is not None
+        assert stored.title == "Chapter 1"
+    finally:
+        async with session_factory() as session:
+            await session.execute(delete(KnowledgeItem).where(KnowledgeItem.source_id == source_id))
+            await session.execute(delete(User).where(User.id == user.id))
+            await session.commit()

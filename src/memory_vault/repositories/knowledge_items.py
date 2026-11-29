@@ -14,11 +14,13 @@ class KnowledgeItemRepository:
     async def get_by_source(
         self,
         *,
+        user_id: uuid.UUID,
         source_type: KnowledgeSourceType,
         source_id: uuid.UUID,
     ) -> KnowledgeItem | None:
-        """Return the knowledge item for this source, or ``None`` when absent."""
+        """Return the knowledge item for this user's source, or ``None`` when absent."""
         stmt = select(KnowledgeItem).where(
+            KnowledgeItem.user_id == user_id,
             KnowledgeItem.source_type == source_type,
             KnowledgeItem.source_id == source_id,
         )
@@ -32,15 +34,16 @@ class KnowledgeItemRepository:
         source_id: uuid.UUID,
         content: str,
         content_hash: str,
+        title: str | None = None,
     ) -> KnowledgeItem | None:
-        """Insert the item unless a row already exists for this source.
+        """Insert the item unless a row already exists for this user's source.
 
         The existence check and the insert are fused into one statement:
-        ``ON CONFLICT`` on the ``(source_type, source_id)`` unique index makes
-        the check atomic, so concurrent producers of the same source cannot
-        both insert a row. ``title`` and ``status`` are left at their model
-        defaults. Returns ``None`` when the row already exists; otherwise
-        returns the inserted item.
+        ``ON CONFLICT`` on the ``(user_id, source_type, source_id)`` unique index
+        makes the check atomic, so concurrent producers of the same source cannot
+        both insert a row. ``status`` is left at its model default; ``title`` is
+        passed through when provided (and defaults to ``None``). Returns ``None``
+        when the row already exists; otherwise returns the inserted item.
         """
         stmt = (
             insert(KnowledgeItem)
@@ -50,9 +53,14 @@ class KnowledgeItemRepository:
                 source_id=source_id,
                 content=content,
                 content_hash=content_hash,
+                title=title,
             )
             .on_conflict_do_nothing(
-                index_elements=[KnowledgeItem.source_type, KnowledgeItem.source_id],
+                index_elements=[
+                    KnowledgeItem.user_id,
+                    KnowledgeItem.source_type,
+                    KnowledgeItem.source_id,
+                ],
             )
             .returning(KnowledgeItem)
         )

@@ -23,11 +23,76 @@ class KnowledgeItemCreationResult:
     item: KnowledgeItem | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class KnowledgeSourceInput:
+    user_id: uuid.UUID
+    source_type: KnowledgeSourceType
+    source_id: uuid.UUID
+    text: str
+    title: str | None = None
+
+
 class KnowledgeItemService:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
         self.messages = SavedMessageRepository(session)
         self.knowledge_items = KnowledgeItemRepository(session)
+
+    async def create_from_source(self, source: KnowledgeSourceInput) -> KnowledgeItemCreationResult:
+        """Normalize source text and create its knowledge item if absent.
+
+        This service owns the unit of work: one ``session.begin()`` transaction
+        contains the existence check and the insert. Callers must pass a session
+        that is not already inside an explicit transaction and must use
+        ``expire_on_commit=False`` if they read the returned item after the
+        session closes.
+        """
+        async with self.session.begin():
+            return await self._create(source)
+
+    async def _create(self, source: KnowledgeSourceInput) -> KnowledgeItemCreationResult:
+        existing = await self.knowledge_items.get_by_source(
+            user_id=source.user_id,
+            source_type=source.source_type,
+            source_id=source.source_id,
+        )
+
+        if existing is not None:
+            return KnowledgeItemCreationResult(
+                KnowledgeItemOutcome.ALREADY_EXISTS,
+                item=existing,
+            )
+
+        normalized = normalize(source.text)
+
+        if normalized.content == "":
+            return KnowledgeItemCreationResult(KnowledgeItemOutcome.EMPTY_CONTENT)
+
+        item = await self.knowledge_items.create_if_absent(
+            user_id=source.user_id,
+            source_type=source.source_type,
+            source_id=source.source_id,
+            content=normalized.content,
+            content_hash=normalized.content_hash,
+            title=source.title,
+        )
+
+        if item is not None:
+            return KnowledgeItemCreationResult(
+                KnowledgeItemOutcome.CREATED,
+                item=item,
+            )
+
+        existing = await self.knowledge_items.get_by_source(
+            user_id=source.user_id,
+            source_type=source.source_type,
+            source_id=source.source_id,
+        )
+
+        return KnowledgeItemCreationResult(
+            KnowledgeItemOutcome.ALREADY_EXISTS,
+            item=existing,
+        )
 
     async def create_from_saved_message(self, message_id: uuid.UUID) -> KnowledgeItemCreationResult:
         """Normalize a saved message and create its knowledge item if absent.
@@ -44,42 +109,11 @@ class KnowledgeItemService:
             if message is None:
                 return KnowledgeItemCreationResult(KnowledgeItemOutcome.MESSAGE_MISSING)
 
-            existing = await self.knowledge_items.get_by_source(
-                source_type=KnowledgeSourceType.TELEGRAM_MESSAGE,
-                source_id=message.id,
-            )
-
-            if existing is not None:
-                return KnowledgeItemCreationResult(
-                    KnowledgeItemOutcome.ALREADY_EXISTS,
-                    item=existing,
+            return await self._create(
+                KnowledgeSourceInput(
+                    user_id=message.user_id,
+                    source_type=KnowledgeSourceType.TELEGRAM_MESSAGE,
+                    source_id=message.id,
+                    text=message.text,
                 )
-
-            normalized = normalize(message.text)
-
-            if normalized.content == "":
-                return KnowledgeItemCreationResult(KnowledgeItemOutcome.EMPTY_CONTENT)
-
-            item = await self.knowledge_items.create_if_absent(
-                user_id=message.user_id,
-                source_type=KnowledgeSourceType.TELEGRAM_MESSAGE,
-                source_id=message.id,
-                content=normalized.content,
-                content_hash=normalized.content_hash,
-            )
-
-            if item is not None:
-                return KnowledgeItemCreationResult(
-                    KnowledgeItemOutcome.CREATED,
-                    item=item,
-                )
-
-            existing = await self.knowledge_items.get_by_source(
-                source_type=KnowledgeSourceType.TELEGRAM_MESSAGE,
-                source_id=message.id,
-            )
-
-            return KnowledgeItemCreationResult(
-                KnowledgeItemOutcome.ALREADY_EXISTS,
-                item=existing,
             )

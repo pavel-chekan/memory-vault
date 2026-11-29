@@ -16,6 +16,9 @@ from memory_vault.models.base import Base, TimestampMixin
 
 class KnowledgeSourceType(StrEnum):
     TELEGRAM_MESSAGE = "TELEGRAM_MESSAGE"
+    URL = "URL"
+    PDF = "PDF"
+    AUDIO = "AUDIO"
 
 
 class KnowledgeItemStatus(StrEnum):
@@ -30,9 +33,10 @@ class KnowledgeItem(TimestampMixin, Base):
 
     __table_args__ = (
         UniqueConstraint(
+            "user_id",
             "source_type",
             "source_id",
-            name="uq_knowledge_items_source_type_source_id",
+            name="uq_knowledge_items_user_id_source_type_source_id",
         ),
     )
 
@@ -59,13 +63,13 @@ class KnowledgeItem(TimestampMixin, Base):
             values_callable=lambda enum: [member.value for member in enum],
         ),
         nullable=False,
-        default=KnowledgeSourceType.TELEGRAM_MESSAGE,
-        server_default=KnowledgeSourceType.TELEGRAM_MESSAGE.value,
     )
 
+    # Soft reference: the source adapter mints a globally unique UUID and owns
+    # referential integrity. No FK by design, so knowledge survives deletion of
+    # the raw source.
     source_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
-        ForeignKey("saved_messages.id", ondelete="CASCADE"),
         nullable=False,
     )
 

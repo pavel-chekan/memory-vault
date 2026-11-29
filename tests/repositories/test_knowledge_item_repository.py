@@ -160,10 +160,12 @@ async def test_get_by_source_returns_item_and_none(
         async with session_factory() as session:
             repo = KnowledgeItemRepository(session)
             found = await repo.get_by_source(
+                user_id=message.user_id,
                 source_type=KnowledgeSourceType.TELEGRAM_MESSAGE,
                 source_id=message.id,
             )
             missing = await repo.get_by_source(
+                user_id=message.user_id,
                 source_type=KnowledgeSourceType.TELEGRAM_MESSAGE,
                 source_id=uuid.uuid4(),
             )
@@ -174,3 +176,72 @@ async def test_get_by_source_returns_item_and_none(
         assert missing is None
     finally:
         await _cleanup(session_factory, message)
+
+
+async def test_create_if_absent_cross_tenant_same_source_allowed(
+    session_factory: SessionFactory,
+) -> None:
+    message_a = await _save_message(session_factory, text="tenant a")
+    message_b = await _save_message(session_factory, text="tenant b")
+
+    source_id = uuid.uuid4()
+
+    try:
+        async with session_factory() as session:
+            repo = KnowledgeItemRepository(session)
+            item_a = await repo.create_if_absent(
+                user_id=message_a.user_id,
+                source_type=KnowledgeSourceType.URL,
+                source_id=source_id,
+                content="tenant a content",
+                content_hash=sha256(b"tenant a content").hexdigest(),
+            )
+            item_b = await repo.create_if_absent(
+                user_id=message_b.user_id,
+                source_type=KnowledgeSourceType.URL,
+                source_id=source_id,
+                content="tenant b content",
+                content_hash=sha256(b"tenant b content").hexdigest(),
+            )
+            await session.commit()
+
+        assert item_a is not None
+        assert item_b is not None
+        assert item_a.id != item_b.id
+
+        async with session_factory() as session:
+            repo = KnowledgeItemRepository(session)
+            found_a = await repo.get_by_source(
+                user_id=message_a.user_id,
+                source_type=KnowledgeSourceType.URL,
+                source_id=source_id,
+            )
+            found_b = await repo.get_by_source(
+                user_id=message_b.user_id,
+                source_type=KnowledgeSourceType.URL,
+                source_id=source_id,
+            )
+            cross_a = await repo.get_by_source(
+                user_id=message_a.user_id,
+                source_type=KnowledgeSourceType.URL,
+                source_id=message_b.id,
+            )
+
+        assert found_a is not None
+        assert found_b is not None
+        assert cross_a is None
+    finally:
+        async with session_factory() as session:
+            await session.execute(delete(KnowledgeItem).where(KnowledgeItem.source_id == source_id))
+            await session.execute(
+                delete(OutboxEvent).where(
+                    OutboxEvent.aggregate_id.in_([message_a.id, message_b.id])
+                )
+            )
+            await session.execute(
+                delete(SavedMessage).where(SavedMessage.id.in_([message_a.id, message_b.id]))
+            )
+            await session.execute(
+                delete(User).where(User.id.in_([message_a.user_id, message_b.user_id]))
+            )
+            await session.commit()
