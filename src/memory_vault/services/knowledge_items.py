@@ -7,7 +7,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from memory_vault.content import normalize
 from memory_vault.models.knowledge_item import KnowledgeItem, KnowledgeSourceType
 from memory_vault.repositories.knowledge_items import KnowledgeItemRepository
+from memory_vault.repositories.outbox import OutboxRepository
 from memory_vault.repositories.saved_messages import SavedMessageRepository
+from memory_vault.services.content_extraction import (
+    EXTRACTION_REQUESTED_EVENT_TYPE,
+    KNOWLEDGE_ITEM_AGGREGATE_TYPE,
+)
 
 
 class KnowledgeItemOutcome(StrEnum):
@@ -37,6 +42,7 @@ class KnowledgeItemService:
         self.session = session
         self.messages = SavedMessageRepository(session)
         self.knowledge_items = KnowledgeItemRepository(session)
+        self.outbox = OutboxRepository(session)
 
     async def create_from_source(self, source: KnowledgeSourceInput) -> KnowledgeItemCreationResult:
         """Normalize source text and create its knowledge item if absent.
@@ -78,6 +84,14 @@ class KnowledgeItemService:
         )
 
         if item is not None:
+            if source.source_type is KnowledgeSourceType.TELEGRAM_MESSAGE:
+                await self.outbox.create(
+                    event_type=EXTRACTION_REQUESTED_EVENT_TYPE,
+                    aggregate_type=KNOWLEDGE_ITEM_AGGREGATE_TYPE,
+                    aggregate_id=item.id,
+                    payload={"knowledge_item_id": str(item.id)},
+                )
+
             return KnowledgeItemCreationResult(
                 KnowledgeItemOutcome.CREATED,
                 item=item,

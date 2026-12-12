@@ -1,6 +1,10 @@
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from memory_vault.services.content_extraction import EXTRACTION_REQUESTED_EVENT_TYPE
 from memory_vault.services.saved_messages import MESSAGE_RECEIVED_EVENT_TYPE
+from memory_vault.workers.extraction_requested import (
+    create_extraction_requested_handler,
+)
 from memory_vault.workers.message_received import create_message_received_handler
 from memory_vault.workers.outbox_worker import OutboxEventHandler
 
@@ -16,4 +20,5 @@ def create_outbox_handlers(
     """
     return {
         MESSAGE_RECEIVED_EVENT_TYPE: create_message_received_handler(session_factory),
+        EXTRACTION_REQUESTED_EVENT_TYPE: create_extraction_requested_handler(session_factory),
     }

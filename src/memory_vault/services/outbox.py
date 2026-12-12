@@ -9,6 +9,14 @@ from memory_vault.repositories.outbox import OutboxRepository
 DEFAULT_MAX_ATTEMPTS = 3
 
 
+class PermanentOutboxError(Exception):
+    """Signal to the outbox worker that an event must never be retried."""
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 class OutboxService:
     def __init__(
         self,

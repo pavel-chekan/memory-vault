@@ -9,17 +9,23 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from memory_vault.content import normalize
+from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import (
     KnowledgeItem,
     KnowledgeItemStatus,
     KnowledgeSourceType,
 )
-from memory_vault.models.outbox_event import OutboxEvent
+from memory_vault.models.outbox_event import OutboxEvent, OutboxEventStatus
 from memory_vault.models.saved_message import SavedMessage
 from memory_vault.models.user import User
 from memory_vault.repositories.knowledge_items import KnowledgeItemRepository
+from memory_vault.repositories.outbox import OutboxRepository
 from memory_vault.schemas.messages import TelegramMessageCreate
 from memory_vault.schemas.users import TelegramUserCreate
+from memory_vault.services.content_extraction import (
+    EXTRACTION_REQUESTED_EVENT_TYPE,
+    KNOWLEDGE_ITEM_AGGREGATE_TYPE,
+)
 from memory_vault.services.knowledge_items import (
     KnowledgeItemCreationResult,
     KnowledgeItemOutcome,
@@ -69,11 +75,56 @@ async def _count_knowledge_items(session_factory: SessionFactory, *, source_id: 
     return int(total or 0)
 
 
+async def _extraction_events_for(
+    session_factory: SessionFactory,
+    *,
+    item_id: uuid.UUID,
+) -> list[OutboxEvent]:
+    async with session_factory() as session:
+        events = await session.scalars(
+            select(OutboxEvent).where(
+                OutboxEvent.event_type == EXTRACTION_REQUESTED_EVENT_TYPE,
+                OutboxEvent.aggregate_id == item_id,
+            )
+        )
+
+        return list(events.all())
+
+
+async def _count_extraction_events(session_factory: SessionFactory) -> int:
+    async with session_factory() as session:
+        total = await session.scalar(
+            select(func.count())
+            .select_from(OutboxEvent)
+            .where(OutboxEvent.event_type == EXTRACTION_REQUESTED_EVENT_TYPE)
+        )
+
+    return int(total or 0)
+
+
 async def _cleanup(session_factory: SessionFactory, messages: list[SavedMessage]) -> None:
     async with session_factory() as session:
         message_ids = [message.id for message in messages]
 
         if message_ids:
+            item_ids = list(
+                (
+                    await session.scalars(
+                        select(KnowledgeItem.id).where(KnowledgeItem.source_id.in_(message_ids))
+                    )
+                ).all()
+            )
+
+            if item_ids:
+                await session.execute(
+                    delete(ContentExtraction).where(
+                        ContentExtraction.knowledge_item_id.in_(item_ids)
+                    )
+                )
+                await session.execute(
+                    delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(item_ids))
+                )
+
             await session.execute(
                 delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(message_ids))
             )
@@ -125,6 +176,88 @@ async def test_normal_text_creates_item(session_factory: SessionFactory) -> None
         assert stored_message.text == "Remember   the milk"
     finally:
         await _cleanup(session_factory, [message])
+
+
+async def test_telegram_creation_enqueues_extraction_event(
+    session_factory: SessionFactory,
+) -> None:
+    message = await _save_message(session_factory, text="remember   the milk")
+
+    try:
+        async with session_factory() as session:
+            result = await KnowledgeItemService(session).create_from_saved_message(message.id)
+
+        assert result.outcome is KnowledgeItemOutcome.CREATED
+        assert result.item is not None
+
+        events = await _extraction_events_for(session_factory, item_id=result.item.id)
+
+        assert len(events) == 1
+        event = events[0]
+        assert event.event_type == "extraction.requested"
+        assert event.event_type == EXTRACTION_REQUESTED_EVENT_TYPE
+        assert event.aggregate_type == "knowledge_item"
+        assert event.aggregate_type == KNOWLEDGE_ITEM_AGGREGATE_TYPE
+        assert event.aggregate_id == result.item.id
+        assert event.payload == {"knowledge_item_id": str(result.item.id)}
+        assert event.status is OutboxEventStatus.PENDING
+    finally:
+        await _cleanup(session_factory, [message])
+
+
+async def test_reprocessing_does_not_enqueue_second_extraction_event(
+    session_factory: SessionFactory,
+) -> None:
+    message = await _save_message(session_factory, text="remember this")
+
+    try:
+        async with session_factory() as session:
+            first = await KnowledgeItemService(session).create_from_saved_message(message.id)
+        async with session_factory() as session:
+            second = await KnowledgeItemService(session).create_from_saved_message(message.id)
+
+        assert first.outcome is KnowledgeItemOutcome.CREATED
+        assert first.item is not None
+        assert second.outcome is KnowledgeItemOutcome.ALREADY_EXISTS
+        assert second.item is not None
+        assert second.item.id == first.item.id
+
+        assert await _count_knowledge_items(session_factory, source_id=message.id) == 1
+        events = await _extraction_events_for(session_factory, item_id=first.item.id)
+        assert len(events) == 1
+    finally:
+        await _cleanup(session_factory, [message])
+
+
+async def test_empty_content_does_not_enqueue_extraction_event(
+    session_factory: SessionFactory,
+) -> None:
+    message = await _save_message(session_factory, text="   \t\n  ")
+
+    try:
+        async with session_factory() as session:
+            result = await KnowledgeItemService(session).create_from_saved_message(message.id)
+
+        assert result.outcome is KnowledgeItemOutcome.EMPTY_CONTENT
+        assert result.item is None
+        assert await _count_knowledge_items(session_factory, source_id=message.id) == 0
+        assert await _count_extraction_events(session_factory) == 0
+    finally:
+        await _cleanup(session_factory, [message])
+
+
+async def test_missing_message_does_not_enqueue_extraction_event(
+    session_factory: SessionFactory,
+) -> None:
+    message_id = uuid.uuid4()
+
+    async with session_factory() as session:
+        result = await KnowledgeItemService(session).create_from_saved_message(message_id)
+
+    assert result.outcome is KnowledgeItemOutcome.MESSAGE_MISSING
+    assert result.item is None
+    assert await _count_knowledge_items(session_factory, source_id=message_id) == 0
+    assert await _count_extraction_events(session_factory) == 0
 
 
 async def test_empty_message_is_skipped(session_factory: SessionFactory) -> None:
@@ -232,6 +365,9 @@ async def test_concurrent_processing_creates_one_item(
         assert first.item.id == second.item.id
 
         assert await _count_knowledge_items(session_factory, source_id=message.id) == 1
+
+        events = await _extraction_events_for(session_factory, item_id=first.item.id)
+        assert len(events) == 1
     finally:
         await _cleanup(session_factory, [message])
 
@@ -306,6 +442,28 @@ async def test_rollback_on_insert_failure(
             stored = await session.get(SavedMessage, message.id)
 
         assert stored is not None
+    finally:
+        await _cleanup(session_factory, [message])
+
+
+async def test_extraction_event_failure_rolls_back_item(
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    message = await _save_message(session_factory, text="remember this")
+
+    async def failing_outbox_create(self: OutboxRepository, **kwargs: Any) -> OutboxEvent:
+        raise RuntimeError("extraction event insert failed")
+
+    monkeypatch.setattr(OutboxRepository, "create", failing_outbox_create)
+
+    try:
+        with pytest.raises(RuntimeError, match="extraction event insert failed"):
+            async with session_factory() as session:
+                await KnowledgeItemService(session).create_from_saved_message(message.id)
+
+        assert await _count_knowledge_items(session_factory, source_id=message.id) == 0
+        assert await _count_extraction_events(session_factory) == 0
     finally:
         await _cleanup(session_factory, [message])
 
@@ -619,6 +777,45 @@ async def test_create_from_source_with_title_persists_it(session_factory: Sessio
 
         assert stored is not None
         assert stored.title == "Chapter 1"
+    finally:
+        async with session_factory() as session:
+            await session.execute(delete(KnowledgeItem).where(KnowledgeItem.source_id == source_id))
+            await session.execute(delete(User).where(User.id == user.id))
+            await session.commit()
+
+
+@pytest.mark.parametrize(
+    "source_type",
+    [
+        KnowledgeSourceType.URL,
+        KnowledgeSourceType.PDF,
+        KnowledgeSourceType.AUDIO,
+    ],
+)
+async def test_non_telegram_source_does_not_enqueue_extraction_event(
+    session_factory: SessionFactory,
+    source_type: KnowledgeSourceType,
+) -> None:
+    user = await _register_bare_user(session_factory)
+    source_id = uuid.uuid4()
+
+    try:
+        async with session_factory() as session:
+            result = await KnowledgeItemService(session).create_from_source(
+                KnowledgeSourceInput(
+                    user_id=user.id,
+                    source_type=source_type,
+                    source_id=source_id,
+                    text="some   text",
+                )
+            )
+
+        assert result.outcome is KnowledgeItemOutcome.CREATED
+        assert result.item is not None
+        assert result.item.source_type == source_type
+
+        assert await _count_extraction_events(session_factory) == 0
+        assert await _extraction_events_for(session_factory, item_id=result.item.id) == []
     finally:
         async with session_factory() as session:
             await session.execute(delete(KnowledgeItem).where(KnowledgeItem.source_id == source_id))

@@ -11,6 +11,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from memory_vault.content import normalize
+from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import KnowledgeItem
 from memory_vault.models.outbox_event import OutboxEvent, OutboxEventStatus
 from memory_vault.models.saved_message import SavedMessage
@@ -19,6 +20,10 @@ from memory_vault.repositories.knowledge_items import KnowledgeItemRepository
 from memory_vault.repositories.saved_messages import SavedMessageRepository
 from memory_vault.schemas.messages import TelegramMessageCreate
 from memory_vault.schemas.users import TelegramUserCreate
+from memory_vault.services.content_extraction import (
+    EXTRACTION_REQUESTED_EVENT_TYPE,
+    KNOWLEDGE_ITEM_AGGREGATE_TYPE,
+)
 from memory_vault.services.outbox import OutboxService
 from memory_vault.services.saved_messages import (
     MESSAGE_RECEIVED_EVENT_TYPE,
@@ -141,6 +146,27 @@ class HandlerHarness:
 
         return event
 
+    async def extraction_events_for(self, item_id: uuid.UUID) -> list[OutboxEvent]:
+        async with self.session_factory() as session:
+            events = await session.scalars(
+                select(OutboxEvent).where(
+                    OutboxEvent.event_type == EXTRACTION_REQUESTED_EVENT_TYPE,
+                    OutboxEvent.aggregate_id == item_id,
+                )
+            )
+
+            return list(events.all())
+
+    async def count_extraction_events(self) -> int:
+        async with self.session_factory() as session:
+            total = await session.scalar(
+                select(func.count())
+                .select_from(OutboxEvent)
+                .where(OutboxEvent.event_type == EXTRACTION_REQUESTED_EVENT_TYPE)
+            )
+
+        return int(total or 0)
+
     async def get(self, event_id: uuid.UUID) -> OutboxEvent | None:
         async with self.session_factory() as session:
             return await session.get(OutboxEvent, event_id)
@@ -151,6 +177,29 @@ class HandlerHarness:
                 await session.execute(delete(OutboxEvent).where(OutboxEvent.id.in_(self.event_ids)))
 
             if self.message_ids:
+                # Resolve the derived knowledge-item ids first so extraction
+                # rows and extraction outbox events (added in a later slice) do
+                # not leak when the items are deleted.
+                item_ids = list(
+                    (
+                        await session.scalars(
+                            select(KnowledgeItem.id).where(
+                                KnowledgeItem.source_id.in_(self.message_ids)
+                            )
+                        )
+                    ).all()
+                )
+
+                if item_ids:
+                    await session.execute(
+                        delete(ContentExtraction).where(
+                            ContentExtraction.knowledge_item_id.in_(item_ids)
+                        )
+                    )
+                    await session.execute(
+                        delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(item_ids))
+                    )
+
                 await session.execute(
                     delete(KnowledgeItem).where(KnowledgeItem.source_id.in_(self.message_ids))
                 )
@@ -200,13 +249,17 @@ def _worker(
     )
 
 
-async def test_registry_registers_message_received_handler(
+async def test_registry_registers_all_handlers(
     handlers: HandlerHarness,
 ) -> None:
     registry = create_outbox_handlers(handlers.session_factory)
 
-    assert set(registry) == {MESSAGE_RECEIVED_EVENT_TYPE}
+    assert set(registry) == {
+        MESSAGE_RECEIVED_EVENT_TYPE,
+        EXTRACTION_REQUESTED_EVENT_TYPE,
+    }
     assert callable(registry[MESSAGE_RECEIVED_EVENT_TYPE])
+    assert callable(registry[EXTRACTION_REQUESTED_EVENT_TYPE])
 
 
 async def test_worker_processes_saved_message_and_creates_item(
@@ -235,6 +288,14 @@ async def test_worker_processes_saved_message_and_creates_item(
     assert item.content == normalized.content
     assert item.content_hash == normalized.content_hash
     assert await handlers.count_knowledge_items(message.id) == 1
+
+    extraction_events = await handlers.extraction_events_for(item.id)
+    assert len(extraction_events) == 1
+    extraction_event = extraction_events[0]
+    assert extraction_event.aggregate_type == KNOWLEDGE_ITEM_AGGREGATE_TYPE
+    assert extraction_event.aggregate_id == item.id
+    assert extraction_event.payload == {"knowledge_item_id": str(item.id)}
+    assert extraction_event.status == OutboxEventStatus.PENDING
 
     # Scope the assertion to this message's own log records: a batch_size=10
     # worker may claim unrelated due events, so the total record count is not
@@ -268,6 +329,10 @@ async def test_handler_invocation_is_idempotent(
     # The handler must not mutate the event; the worker owns completion.
     assert stored.status == OutboxEventStatus.PENDING
     assert await handlers.count_knowledge_items(message.id) == 1
+
+    item = await handlers.knowledge_item_for(message.id)
+    assert item is not None
+    assert len(await handlers.extraction_events_for(item.id)) == 1
 
     first, second = records[0].getMessage(), records[1].getMessage()
     assert "Created knowledge item" in first
@@ -419,6 +484,7 @@ async def test_empty_message_is_processed_without_item(
     assert stored is not None
     assert stored.status == OutboxEventStatus.PROCESSED
     assert await handlers.count_knowledge_items(message.id) == 0
+    assert await handlers.count_extraction_events() == 0
 
     records = [
         record
@@ -461,6 +527,7 @@ async def test_handler_database_failure_marks_event_failed(
     assert stored.last_error is not None
     assert "knowledge insert failed" in stored.last_error
     assert await handlers.count_knowledge_items(message.id) == 0
+    assert await handlers.count_extraction_events() == 0
 
 
 async def test_two_events_for_one_message_create_one_item(
@@ -486,3 +553,7 @@ async def test_two_events_for_one_message_create_one_item(
     assert second is not None
     assert second.status == OutboxEventStatus.PROCESSED
     assert await handlers.count_knowledge_items(message.id) == 1
+
+    item = await handlers.knowledge_item_for(message.id)
+    assert item is not None
+    assert len(await handlers.extraction_events_for(item.id)) == 1

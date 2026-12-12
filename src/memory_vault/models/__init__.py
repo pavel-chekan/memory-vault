@@ -1,4 +1,5 @@
 from memory_vault.models.base import Base
+from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import (
     KnowledgeItem,
     KnowledgeItemStatus,
@@ -10,6 +11,7 @@ from memory_vault.models.user import User
 
 __all__ = [
     "Base",
+    "ContentExtraction",
     "KnowledgeItem",
     "KnowledgeItemStatus",
     "KnowledgeSourceType",

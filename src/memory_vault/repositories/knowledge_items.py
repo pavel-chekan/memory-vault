@@ -11,6 +11,9 @@ class KnowledgeItemRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
+    async def get_by_id(self, item_id: uuid.UUID) -> KnowledgeItem | None:
+        return await self.session.get(KnowledgeItem, item_id)
+
     async def get_by_source(
         self,
         *,

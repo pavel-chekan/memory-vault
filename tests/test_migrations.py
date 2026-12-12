@@ -15,6 +15,7 @@ from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from memory_vault.config import get_settings
+from memory_vault.content.extraction.types import ExtractionStatus, ExtractorType
 from memory_vault.models import Base
 from memory_vault.models.knowledge_item import KnowledgeSourceType
 
@@ -139,6 +140,56 @@ async def _reflect_knowledge_items(scratch_db: str) -> dict[str, Any]:
         await connection.close()
 
 
+async def _reflect_content_extractions(scratch_db: str) -> dict[str, Any]:
+    app_settings = get_settings()
+    connection = await _connect_to(app_settings, database=scratch_db)
+    try:
+        columns = await connection.fetch(
+            """
+            SELECT column_name, is_nullable, column_default
+            FROM information_schema.columns
+            WHERE table_name = 'content_extractions'
+            """
+        )
+        fk_targets = await connection.fetch(
+            """
+            SELECT con.conname, rel.relname AS referred_table,
+                   pg_get_constraintdef(con.oid) AS definition,
+                   (SELECT string_agg(att.attname, ',')
+                    FROM unnest(con.conkey) AS k(attnum)
+                    JOIN pg_attribute att
+                    ON att.attrelid = con.conrelid AND att.attnum = k.attnum) AS constrained_cols
+            FROM pg_constraint con
+            JOIN pg_class rel ON rel.oid = con.confrelid
+            JOIN pg_class source ON source.oid = con.conrelid
+            WHERE source.relname = 'content_extractions' AND con.contype = 'f'
+            """
+        )
+        checks = await connection.fetch(
+            """
+            SELECT con.conname, pg_get_constraintdef(con.oid) AS definition
+            FROM pg_constraint con
+            WHERE con.conrelid = 'content_extractions'::regclass
+              AND con.contype = 'c'
+            """
+        )
+        indexes = await connection.fetch(
+            """
+            SELECT indexname, indexdef
+            FROM pg_indexes
+            WHERE tablename = 'content_extractions'
+            """
+        )
+        return {
+            "columns": {row["column_name"]: row for row in columns},
+            "fks": {row["conname"]: row for row in fk_targets},
+            "checks": {row["conname"]: row["definition"] for row in checks},
+            "indexes": {row["indexname"]: row["indexdef"] for row in indexes},
+        }
+    finally:
+        await connection.close()
+
+
 def _assert_patched(scratch_db: str, app_db: str) -> None:
     """Assert the patched settings point at the scratch DB, never at app/test DB."""
     settings = memory_vault_config_get_settings()
@@ -250,6 +301,7 @@ def test_migration_upgrade_downgrade_reupgrade_and_reflect() -> None:
         assert diffs == [], f"model/migration drift detected: {diffs}"
 
         reflection = asyncio.run(_reflect_knowledge_items(scratch_db))
+        extraction_reflection = asyncio.run(_reflect_content_extractions(scratch_db))
     finally:
         monkeypatch.undo()
         asyncio.run(_drop_scratch(scratch_db))
@@ -277,3 +329,67 @@ def test_migration_upgrade_downgrade_reupgrade_and_reflect() -> None:
     assert uq_name == "uq_knowledge_items_user_id_source_type_source_id"
     assert set(uq_cols.split(",")) == {"user_id", "source_type", "source_id"}
     assert "uq_knowledge_items_source_type_source_id" not in uniques
+
+    extraction_columns = extraction_reflection["columns"]
+
+    assert "metadata" in extraction_columns
+    assert "extraction_metadata" not in extraction_columns
+    metadata_column = extraction_columns["metadata"]
+    assert metadata_column["is_nullable"] == "NO"
+    assert "{}" in str(metadata_column["column_default"])
+
+    for column_name in ("knowledge_item_id", "status"):
+        assert extraction_columns[column_name]["is_nullable"] == "NO", column_name
+
+    for column_name in (
+        "extractor_type",
+        "extractor_version",
+        "content",
+        "content_hash",
+        "empty_reason",
+    ):
+        assert extraction_columns[column_name]["is_nullable"] == "YES", column_name
+
+    extraction_fks = extraction_reflection["fks"]
+    assert len(extraction_fks) == 1, extraction_fks
+    extraction_fk = next(iter(extraction_fks.values()))
+    assert extraction_fk["referred_table"] == "knowledge_items"
+    assert extraction_fk["constrained_cols"] == "knowledge_item_id"
+    assert "ON DELETE CASCADE" in str(extraction_fk["definition"]).upper()
+
+    extraction_checks = extraction_reflection["checks"]
+
+    extractor_type_check = extraction_checks[
+        "ck_content_extractions_content_extraction_extractor_type"
+    ]
+    assert set(re.findall(r"'([^']+)'", extractor_type_check)) == {
+        member.value for member in ExtractorType
+    }
+
+    status_check = extraction_checks["ck_content_extractions_content_extraction_status"]
+    assert set(re.findall(r"'([^']+)'", status_check)) == {
+        member.value for member in ExtractionStatus
+    }
+
+    for constraint_name in (
+        "extractor_pair_consistency",
+        "extractor_version_positive",
+        "terminal_has_extractor",
+        "success_consistency",
+        "empty_consistency",
+        "failed_consistency",
+    ):
+        assert f"ck_content_extractions_{constraint_name}" in extraction_checks
+
+    extraction_indexes = extraction_reflection["indexes"]
+
+    terminal_index = extraction_indexes["uq_content_extractions_item_type_version_terminal"]
+    assert "UNIQUE INDEX" in terminal_index
+    for column_name in ("knowledge_item_id", "extractor_type", "extractor_version"):
+        assert column_name in terminal_index
+    assert "SUCCESS" in terminal_index
+    assert "EMPTY" in terminal_index
+
+    item_index = extraction_indexes["ix_content_extractions_knowledge_item_id"]
+    assert "knowledge_item_id" in item_index
+    assert "UNIQUE" not in item_index.upper()

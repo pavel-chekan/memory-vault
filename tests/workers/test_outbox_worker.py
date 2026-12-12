@@ -11,7 +11,11 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from memory_vault.models.outbox_event import OutboxEvent, OutboxEventStatus
-from memory_vault.services.outbox import DEFAULT_MAX_ATTEMPTS, OutboxService
+from memory_vault.services.outbox import (
+    DEFAULT_MAX_ATTEMPTS,
+    OutboxService,
+    PermanentOutboxError,
+)
 from memory_vault.workers.outbox_worker import OutboxWorker
 
 SessionFactory = async_sessionmaker[AsyncSession]
@@ -1222,3 +1226,88 @@ async def test_wait_for_stop_times_out_when_stop_is_not_requested(
         await asyncio.wait_for(worker.wait_for_stop(), timeout=0.05)
 
     assert asyncio.get_running_loop().time() - start >= 0.05
+
+
+async def test_permanent_error_marks_event_failed_immediately(
+    outbox: OutboxHarness,
+) -> None:
+    event = await outbox.create_event()
+
+    async def handler(_: OutboxEvent) -> None:
+        raise PermanentOutboxError("permanent")
+
+    # max_attempts=3 proves the failure is terminal regardless of the threshold.
+    worker = _worker(outbox, handler, max_attempts=3)
+
+    processed = await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    stored = await outbox.get(event.id)
+
+    assert processed == 1
+    assert stored is not None
+    assert stored.status == OutboxEventStatus.FAILED
+    assert stored.attempt_count == 1
+    assert stored.locked_by is None
+    assert stored.lease_token is None
+    assert stored.lease_expires_at is None
+    assert stored.last_error == "permanent"
+
+    # A permanent failure is never retried: a later run claims nothing.
+    later = await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    assert later == 0
+
+
+async def test_permanent_error_without_valid_lease_does_not_crash(
+    outbox: OutboxHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    event = await outbox.create_event()
+
+    async def lost_lease(self: OutboxService, *args: Any, **kwargs: Any) -> OutboxEvent | None:
+        return None
+
+    monkeypatch.setattr(OutboxService, "mark_failed", lost_lease)
+
+    async def handler(_: OutboxEvent) -> None:
+        raise PermanentOutboxError("permanent")
+
+    worker = _worker(outbox, handler, max_attempts=3)
+
+    processed = await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    stored = await outbox.get(event.id)
+
+    assert processed == 1
+    # The lease is not released when the write is rejected; it must expire.
+    assert stored is not None
+    assert stored.status == OutboxEventStatus.PROCESSING
+
+
+async def test_permanent_error_database_error_does_not_crash_worker(
+    outbox: OutboxHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    event = await outbox.create_event()
+
+    async def broken_mark_failed(
+        self: OutboxService,
+        *args: Any,
+        **kwargs: Any,
+    ) -> OutboxEvent | None:
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(OutboxService, "mark_failed", broken_mark_failed)
+
+    async def handler(_: OutboxEvent) -> None:
+        raise PermanentOutboxError("permanent")
+
+    worker = _worker(outbox, handler, max_attempts=3)
+
+    processed = await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    stored = await outbox.get(event.id)
+
+    assert processed == 1
+    assert stored is not None
+    assert stored.status == OutboxEventStatus.PROCESSING

@@ -178,6 +178,38 @@ async def test_get_by_source_returns_item_and_none(
         await _cleanup(session_factory, message)
 
 
+async def test_get_by_id_returns_item_and_none(
+    session_factory: SessionFactory,
+) -> None:
+    message = await _save_message(session_factory, text="remember this")
+
+    try:
+        async with session_factory() as session:
+            repo = KnowledgeItemRepository(session)
+            item = await repo.create_if_absent(
+                user_id=message.user_id,
+                source_type=KnowledgeSourceType.TELEGRAM_MESSAGE,
+                source_id=message.id,
+                content="some content",
+                content_hash=sha256(b"some content").hexdigest(),
+            )
+            await session.commit()
+
+        assert item is not None
+
+        async with session_factory() as session:
+            repo = KnowledgeItemRepository(session)
+            found = await repo.get_by_id(item.id)
+            missing = await repo.get_by_id(uuid.uuid4())
+
+        assert found is not None
+        assert found.id == item.id
+        assert found.content == "some content"
+        assert missing is None
+    finally:
+        await _cleanup(session_factory, message)
+
+
 async def test_create_if_absent_cross_tenant_same_source_allowed(
     session_factory: SessionFactory,
 ) -> None:

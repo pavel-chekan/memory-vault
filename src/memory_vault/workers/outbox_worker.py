@@ -6,7 +6,11 @@ from collections.abc import Awaitable, Callable
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from memory_vault.models.outbox_event import OutboxEvent
-from memory_vault.services.outbox import DEFAULT_MAX_ATTEMPTS, OutboxService
+from memory_vault.services.outbox import (
+    DEFAULT_MAX_ATTEMPTS,
+    OutboxService,
+    PermanentOutboxError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -256,6 +260,7 @@ class OutboxWorker:
         lease_lost = False
         handler_timeout_error: BaseException | None = None
         heartbeat_error: BaseException | None = None
+        permanent_error: BaseException | None = None
         handler_error: BaseException | None = None
 
         try:
@@ -274,6 +279,8 @@ class OutboxWorker:
             heartbeat_error = errors.exceptions[0]
         except* HandlerTimeoutError as errors:
             handler_timeout_error = errors.exceptions[0]
+        except* PermanentOutboxError as errors:
+            permanent_error = errors.exceptions[0]
         except* Exception as errors:
             handler_error = errors.exceptions[0]
 
@@ -294,6 +301,19 @@ class OutboxWorker:
                 exc_info=heartbeat_error.__cause__,
             )
             await self._fail_safely(event, lease_token, _error_text(heartbeat_error))
+            return
+
+        if permanent_error is not None:
+            logger.error(
+                "Outbox event %s failed permanently",
+                event.id,
+                exc_info=permanent_error,
+            )
+            await self._mark_failed_safely(
+                event,
+                lease_token,
+                _error_text(permanent_error),
+            )
             return
 
         if handler_timeout_error is not None:
@@ -437,5 +457,35 @@ class OutboxWorker:
         if failed is None:
             logger.warning(
                 "Outbox event %s was not failed because this worker no longer holds a valid lease",
+                event.id,
+            )
+
+    async def _mark_failed_safely(
+        self,
+        event: OutboxEvent,
+        lease_token: uuid.UUID,
+        error: str,
+    ) -> None:
+        try:
+            # OutboxService owns the write transaction (commit on success).
+            async with self.session_factory() as session:
+                failed = await self._service(session).mark_failed(
+                    event.id,
+                    self.worker_id,
+                    lease_token,
+                    error,
+                )
+        except Exception:
+            logger.exception(
+                "Failed to mark outbox event %s as permanently failed; "
+                "its lease will expire and the event will be retried",
+                event.id,
+            )
+            return
+
+        if failed is None:
+            logger.warning(
+                "Outbox event %s was not marked failed because this worker "
+                "no longer holds a valid lease",
                 event.id,
             )
