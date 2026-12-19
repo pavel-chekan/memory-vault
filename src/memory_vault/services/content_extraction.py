@@ -1,5 +1,6 @@
 import asyncio
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -16,7 +17,9 @@ from memory_vault.content.extraction import (
     TerminalExtractionError,
     TextExtractor,
     TextInput,
+    WebPageInput,
 )
+from memory_vault.content.extraction.web import WebPageExtractor
 from memory_vault.models.knowledge_item import KnowledgeSourceType
 from memory_vault.repositories.content_extractions import ContentExtractionRepository
 from memory_vault.repositories.knowledge_items import KnowledgeItemRepository
@@ -49,6 +52,17 @@ class _ExtractionSource:
 
 _EXTRACTORS: dict[KnowledgeSourceType, ContentExtractor[Any]] = {
     KnowledgeSourceType.TELEGRAM_MESSAGE: TextExtractor(),
+    KnowledgeSourceType.URL: WebPageExtractor(),
+}
+
+_INPUT_BUILDERS: dict[
+    KnowledgeSourceType,
+    Callable[[_ExtractionSource], TextInput | WebPageInput],
+] = {
+    KnowledgeSourceType.TELEGRAM_MESSAGE: lambda source: TextInput(
+        text=source.content, title=source.title
+    ),
+    KnowledgeSourceType.URL: lambda source: WebPageInput(url=source.content),
 }
 
 
@@ -79,8 +93,9 @@ class ContentExtractionService:
                 title=item.title,
             )
             extractor = _EXTRACTORS.get(source.source_type)
+            input_builder = _INPUT_BUILDERS.get(source.source_type)
 
-            if extractor is not None:
+            if extractor is not None and input_builder is not None:
                 existing = await self.extractions.get_terminal(
                     knowledge_item_id=source.knowledge_item_id,
                     extractor_type=extractor.extractor_type,
@@ -92,16 +107,18 @@ class ContentExtractionService:
                         existing.status,
                     )
 
-        if extractor is None:
+        if extractor is None or input_builder is None:
             error = TerminalExtractionError(
                 UNSUPPORTED_SOURCE_TYPE_CODE,
                 f"no extractor is wired for source type {source.source_type.value}",
             )
-            await self._persist_failure(source, None, error)
+            await self._persist_failure(source, extractor, error)
             raise PermanentOutboxError(str(error), code=error.code) from error
 
+        source_input = input_builder(source)
+
         try:
-            result = await extractor.extract(TextInput(text=source.content, title=source.title))
+            result = await extractor.extract(source_input)
         except asyncio.CancelledError:
             raise
         except TerminalExtractionError as exc:

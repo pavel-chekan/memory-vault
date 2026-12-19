@@ -21,11 +21,26 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from memory_vault.content import normalize
-from memory_vault.content.extraction import ExtractionStatus, ExtractorType
+from memory_vault.content.extraction import (
+    ExtractionStatus,
+    ExtractorType,
+    RetryableExtractionError,
+)
+from memory_vault.content.extraction.web import (
+    ExtractedHtml,
+    FetchedPage,
+    WebPageExtractor,
+)
+from memory_vault.content.extraction.web.errors import (
+    WEB_CONNECT_ERROR,
+    WEB_HOST_BLOCKED,
+    WEB_USERINFO_NOT_ALLOWED,
+)
+from memory_vault.content.urls import url_source_id
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import (
     KnowledgeItem,
@@ -38,6 +53,7 @@ from memory_vault.models.user import User
 from memory_vault.repositories.content_extractions import ContentExtractionRepository
 from memory_vault.schemas.messages import TelegramMessageCreate
 from memory_vault.schemas.users import TelegramUserCreate
+from memory_vault.services import content_extraction as content_extraction_module
 from memory_vault.services.content_extraction import (
     EXTRACTION_REQUESTED_EVENT_TYPE,
     KNOWLEDGE_ITEM_AGGREGATE_TYPE,
@@ -57,6 +73,57 @@ CONTENT_EXTRACTED_EVENT_TYPE = "content.extracted"
 
 def _unique_telegram_id() -> int:
     return uuid.uuid4().int % (2**62)
+
+
+class _FakeFetcher:
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+
+    async def fetch(self, url: str) -> FetchedPage:
+        self.urls.append(url)
+        return FetchedPage(
+            final_url=url,
+            status_code=200,
+            content_type="text/html",
+            charset="utf-8",
+            body=b"<html><body>fake</body></html>",
+        )
+
+
+class _FakeParser:
+    def __init__(self) -> None:
+        self.calls: list[tuple[bytes | str, str, str | None]] = []
+
+    def extract(
+        self,
+        html: bytes | str,
+        base_url: str,
+        *,
+        charset: str | None = None,
+    ) -> ExtractedHtml:
+        self.calls.append((html, base_url, charset))
+        return ExtractedHtml(
+            content="  Fake   page body ",
+            title="Fake Page",
+            metadata={"author": "Tester"},
+        )
+
+
+class _RetryingFetcher:
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+
+    async def fetch(self, url: str) -> FetchedPage:
+        self.urls.append(url)
+        if len(self.urls) == 1:
+            raise RetryableExtractionError(WEB_CONNECT_ERROR, "later")
+        return FetchedPage(
+            final_url=url,
+            status_code=200,
+            content_type="text/html",
+            charset="utf-8",
+            body=b"<html><body>recovered</body></html>",
+        )
 
 
 class IntegrationHarness:
@@ -205,6 +272,30 @@ class IntegrationHarness:
                 select(KnowledgeItem).where(KnowledgeItem.source_id == message_id)
             )
 
+    async def url_item_for(
+        self,
+        message: SavedMessage,
+        canonical_url: str,
+    ) -> KnowledgeItem | None:
+        async with self.session_factory() as session:
+            return await session.scalar(
+                select(KnowledgeItem).where(
+                    KnowledgeItem.user_id == message.user_id,
+                    KnowledgeItem.source_type == KnowledgeSourceType.URL,
+                    KnowledgeItem.source_id == url_source_id(message.user_id, canonical_url),
+                )
+            )
+
+    async def make_available(self, event_id: uuid.UUID) -> None:
+        """Skip the retry backoff so the next claim happens immediately."""
+        async with self.session_factory() as session:
+            await session.execute(
+                update(OutboxEvent)
+                .where(OutboxEvent.id == event_id)
+                .values(available_at=func.now())
+            )
+            await session.commit()
+
     async def count_items_for(self, message_id: uuid.UUID) -> int:
         async with self.session_factory() as session:
             total = await session.scalar(
@@ -243,6 +334,14 @@ class IntegrationHarness:
                     )
                 ).all()
                 item_ids.update(derived_item_ids)
+
+            if self.user_ids:
+                user_item_ids = (
+                    await session.scalars(
+                        select(KnowledgeItem.id).where(KnowledgeItem.user_id.in_(self.user_ids))
+                    )
+                ).all()
+                item_ids.update(user_item_ids)
 
             if item_ids:
                 await session.execute(
@@ -548,7 +647,7 @@ async def test_extraction_is_additive_for_multiple_sources(
     )
     url_item = await integration.create_item(
         source_type=KnowledgeSourceType.URL,
-        content="opaque url payload",
+        content="http://localhost/",
         title="URL item",
     )
     pdf_event = await integration.create_event(item_id=pdf_item.id)
@@ -560,7 +659,7 @@ async def test_extraction_is_additive_for_multiple_sources(
 
     assert processed >= 2
 
-    for item, event in ((pdf_item, pdf_event), (url_item, url_event)):
+    for item, event in ((pdf_item, pdf_event),):
         stored_event = await integration.get_event(event.id)
         rows = await integration.extractions_for(item.id)
         stored_item = await integration.get_item(item.id)
@@ -592,3 +691,299 @@ async def test_extraction_is_additive_for_multiple_sources(
         assert stored_item.content_hash == item.content_hash
         assert stored_item.title == item.title
         assert stored_item.status == KnowledgeItemStatus.PENDING
+
+    stored_url_event = await integration.get_event(url_event.id)
+    stored_url_item = await integration.get_item(url_item.id)
+    url_rows = await integration.extractions_for(url_item.id)
+
+    assert stored_url_event is not None
+    assert stored_url_event.status == OutboxEventStatus.FAILED
+    assert stored_url_event.attempt_count == 1
+    assert stored_url_event.last_error is not None
+    assert WEB_HOST_BLOCKED in stored_url_event.last_error
+    assert UNSUPPORTED_SOURCE_TYPE_CODE not in stored_url_event.last_error
+    assert stored_url_event.locked_by is None
+    assert stored_url_event.lease_token is None
+    assert stored_url_event.lease_expires_at is None
+
+    assert len(url_rows) == 1
+    url_row = url_rows[0]
+    assert url_row.status == ExtractionStatus.FAILED
+    assert url_row.extractor_type == ExtractorType.WEB_PAGE
+    assert url_row.extractor_version == 1
+    assert url_row.error_code == WEB_HOST_BLOCKED
+    assert url_row.error_message is not None
+    assert url_row.content is None
+    assert url_row.content_hash is None
+    assert url_row.title is None
+    assert url_row.empty_reason is None
+
+    assert stored_url_item is not None
+    assert stored_url_item.content == url_item.content == "http://localhost/"
+    assert stored_url_item.content_hash == url_item.content_hash
+    assert stored_url_item.title == url_item.title
+    assert stored_url_item.status == KnowledgeItemStatus.PENDING
+
+
+async def test_url_message_end_to_end_success(
+    integration: IntegrationHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fetcher = _FakeFetcher()
+    parser = _FakeParser()
+    monkeypatch.setitem(
+        content_extraction_module._EXTRACTORS,
+        KnowledgeSourceType.URL,
+        WebPageExtractor(fetcher=fetcher, parser=parser),
+    )
+    canonical_url = "https://example.com/page"
+    message = await integration.save_message(text=canonical_url)
+    worker = _worker(integration)
+
+    first_pass = await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    assert first_pass >= 1
+
+    message_events = await integration.message_events_for(message.id)
+    assert len(message_events) == 1
+    stored_message_event = await integration.get_event(message_events[0].id)
+    assert stored_message_event is not None
+    assert stored_message_event.status == OutboxEventStatus.PROCESSED
+
+    item = await integration.url_item_for(message, canonical_url)
+    assert item is not None
+    assert item.user_id == message.user_id
+    assert item.source_type == KnowledgeSourceType.URL
+    assert item.source_id == url_source_id(message.user_id, canonical_url)
+    assert item.content == canonical_url
+    assert item.content_hash == normalize(canonical_url).content_hash
+    assert item.title is None
+    assert item.status == KnowledgeItemStatus.PENDING
+    assert await integration.count_items_for(message.id) == 0
+
+    extraction_events = await integration.extraction_events_for(item.id)
+    assert len(extraction_events) == 1
+    extraction_event = extraction_events[0]
+    assert extraction_event.status == OutboxEventStatus.PENDING
+    assert extraction_event.payload == {"knowledge_item_id": str(item.id)}
+
+    content_before = item.content
+    hash_before = item.content_hash
+    status_before = item.status
+    title_before = item.title
+
+    second_pass = await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    assert second_pass >= 1
+
+    stored_event = await integration.get_event(extraction_event.id)
+    assert stored_event is not None
+    assert stored_event.status == OutboxEventStatus.PROCESSED
+    assert stored_event.processed_at is not None
+    assert stored_event.last_error is None
+
+    rows = await integration.extractions_for(item.id)
+    assert len(rows) == 1
+    row = rows[0]
+    normalized = normalize("  Fake   page body ")
+    assert row.status == ExtractionStatus.SUCCESS
+    assert row.extractor_type == ExtractorType.WEB_PAGE
+    assert row.extractor_version == 1
+    assert row.content == normalized.content
+    assert row.content_hash == normalized.content_hash
+    assert row.title == "Fake Page"
+    assert row.extraction_metadata == {
+        "author": "Tester",
+        "final_url": canonical_url,
+        "status_code": 200,
+        "content_type": "text/html",
+        "charset": "utf-8",
+    }
+    assert row.error_code is None
+    assert row.error_message is None
+    assert row.empty_reason is None
+
+    assert fetcher.urls == [canonical_url]
+    assert len(parser.calls) == 1
+    seen_html, seen_base_url, seen_charset = parser.calls[0]
+    assert seen_html == b"<html><body>fake</body></html>"
+    assert seen_base_url == canonical_url
+    assert seen_charset == "utf-8"
+
+    item_after = await integration.get_item(item.id)
+    assert item_after is not None
+    assert item_after.content == content_before
+    assert item_after.content_hash == hash_before
+    assert item_after.title == title_before
+    assert item_after.status == status_before == KnowledgeItemStatus.PENDING
+
+
+async def test_url_message_end_to_end_terminal_failure(
+    integration: IntegrationHarness,
+) -> None:
+    canonical_url = "http://localhost/"
+    message = await integration.save_message(text=canonical_url)
+    worker = _worker(integration, max_attempts=3)
+
+    await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    item = await integration.url_item_for(message, canonical_url)
+    assert item is not None
+    assert item.source_type == KnowledgeSourceType.URL
+
+    extraction_events = await integration.extraction_events_for(item.id)
+    assert len(extraction_events) == 1
+    extraction_event = extraction_events[0]
+    assert extraction_event.status == OutboxEventStatus.PENDING
+
+    await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    stored_event = await integration.get_event(extraction_event.id)
+    assert stored_event is not None
+    assert stored_event.status == OutboxEventStatus.FAILED
+    assert stored_event.attempt_count == 1
+    assert stored_event.last_error is not None
+    assert WEB_HOST_BLOCKED in stored_event.last_error
+    assert stored_event.locked_by is None
+    assert stored_event.lease_token is None
+    assert stored_event.lease_expires_at is None
+
+    rows = await integration.extractions_for(item.id)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.status == ExtractionStatus.FAILED
+    assert row.extractor_type == ExtractorType.WEB_PAGE
+    assert row.extractor_version == 1
+    assert row.error_code == WEB_HOST_BLOCKED
+    assert row.content is None
+    assert row.content_hash is None
+    assert row.title is None
+    assert row.empty_reason is None
+
+    item_after = await integration.get_item(item.id)
+    assert item_after is not None
+    assert item_after.content == item.content
+    assert item_after.content_hash == item.content_hash
+    assert item_after.status == KnowledgeItemStatus.PENDING
+
+    # A terminal failure must never be retried.
+    second_pass = await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    assert second_pass == 0
+
+
+async def test_url_message_end_to_end_terminal_userinfo_failure(
+    integration: IntegrationHarness,
+) -> None:
+    canonical_url = "http://user:pass@example.com/"
+    message = await integration.save_message(text=canonical_url)
+    worker = _worker(integration, max_attempts=3)
+
+    await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    item = await integration.url_item_for(message, canonical_url)
+    assert item is not None
+    assert item.source_type == KnowledgeSourceType.URL
+    content_before = item.content
+    hash_before = item.content_hash
+    title_before = item.title
+    status_before = item.status
+
+    extraction_events = await integration.extraction_events_for(item.id)
+    assert len(extraction_events) == 1
+    extraction_event = extraction_events[0]
+    assert extraction_event.status == OutboxEventStatus.PENDING
+
+    await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    stored_event = await integration.get_event(extraction_event.id)
+    assert stored_event is not None
+    assert stored_event.status == OutboxEventStatus.FAILED
+    assert stored_event.attempt_count == 1
+    assert stored_event.last_error is not None
+    assert WEB_USERINFO_NOT_ALLOWED in stored_event.last_error
+    assert stored_event.locked_by is None
+    assert stored_event.lease_token is None
+    assert stored_event.lease_expires_at is None
+
+    rows = await integration.extractions_for(item.id)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.status == ExtractionStatus.FAILED
+    assert row.extractor_type == ExtractorType.WEB_PAGE
+    assert row.extractor_version == 1
+    assert row.error_code == WEB_USERINFO_NOT_ALLOWED
+    assert row.content is None
+    assert row.content_hash is None
+    assert row.title is None
+    assert row.empty_reason is None
+
+    item_after = await integration.get_item(item.id)
+    assert item_after is not None
+    assert item_after.content == content_before == canonical_url
+    assert item_after.content_hash == hash_before
+    assert item_after.title == title_before
+    assert item_after.status == status_before == KnowledgeItemStatus.PENDING
+
+    # A terminal failure must never be retried.
+    second_pass = await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    assert second_pass == 0
+
+
+async def test_url_message_end_to_end_retryable_failure_then_success(
+    integration: IntegrationHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fetcher = _RetryingFetcher()
+    parser = _FakeParser()
+    monkeypatch.setitem(
+        content_extraction_module._EXTRACTORS,
+        KnowledgeSourceType.URL,
+        WebPageExtractor(fetcher=fetcher, parser=parser),
+    )
+    canonical_url = "https://example.com/retry"
+    message = await integration.save_message(text=canonical_url)
+    worker = _worker(integration, max_attempts=3)
+
+    await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    item = await integration.url_item_for(message, canonical_url)
+    assert item is not None
+
+    extraction_events = await integration.extraction_events_for(item.id)
+    assert len(extraction_events) == 1
+    extraction_event = extraction_events[0]
+
+    await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    first_event = await integration.get_event(extraction_event.id)
+    assert first_event is not None
+    assert first_event.status == OutboxEventStatus.PENDING
+    assert first_event.attempt_count == 1
+    assert first_event.last_error is not None
+    assert WEB_CONNECT_ERROR in first_event.last_error
+
+    rows_after_first = await integration.extractions_for(item.id)
+    assert len(rows_after_first) == 1
+    failed_row = rows_after_first[0]
+    assert failed_row.status == ExtractionStatus.FAILED
+    assert failed_row.extractor_type == ExtractorType.WEB_PAGE
+    assert failed_row.extractor_version == 1
+    assert failed_row.error_code == WEB_CONNECT_ERROR
+
+    await integration.make_available(extraction_event.id)
+    await asyncio.wait_for(worker.run_once(), timeout=5)
+
+    second_event = await integration.get_event(extraction_event.id)
+    assert second_event is not None
+    assert second_event.status == OutboxEventStatus.PROCESSED
+    assert second_event.last_error is None
+
+    rows = await integration.extractions_for(item.id)
+    assert len(rows) == 2
+    assert {row.status for row in rows} == {
+        ExtractionStatus.FAILED,
+        ExtractionStatus.SUCCESS,
+    }
+    assert fetcher.urls == [canonical_url, canonical_url]

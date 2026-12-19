@@ -30,6 +30,7 @@ from memory_vault.content.extraction.web.urls import (
     validate_addresses,
     validate_url,
 )
+from memory_vault.content.urls import canonicalize_url
 
 _BLOCKED_IPV4_ADDRESSES = [
     "0.1.2.3",
@@ -496,3 +497,27 @@ def test_validate_addresses_invalid_entry_is_dns_failure() -> None:
 
 def test_validate_addresses_rejects_scope_invalid_entry() -> None:
     _expect_addresses_error("example.com", ["999.999.999.999"], WEB_DNS_FAILURE)
+
+
+# --- policy-free canonicalization parity ----------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "http://example.com",
+        "HTTPS://Example.COM/Path?Q=1",
+        "http://example.com:80/",
+        "https://example.com./x",
+        "https://bücher.example/x",
+        "https://[2606:4700:4700::1111]/",
+        "http://93.184.216.34/",
+    ],
+)
+def test_policy_free_canonicalizer_matches_validate_url_for_allowed_forms(raw: str) -> None:
+    # Only policy-allowed forms are compared: validate_url rejects userinfo,
+    # non-default ports, blocked hosts, zone identifiers/percent-encoded hosts,
+    # and URLs exceeding MAX_URL_LENGTH by design. Scheme casing is not an
+    # exclusion reason: validate_url lowercases the scheme, so HTTPS:// is
+    # accepted.
+    assert canonicalize_url(raw) == validate_url(raw).url

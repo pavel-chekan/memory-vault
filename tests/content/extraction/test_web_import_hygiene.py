@@ -49,12 +49,20 @@ def test_extraction_package_import_loads_no_web_or_heavy_dependencies() -> None:
     assert completed.returncode == 0, completed.stderr
 
 
-def test_services_content_extraction_import_loads_no_web_or_httpx() -> None:
+def test_content_urls_import_loads_no_heavy_or_orm_dependencies() -> None:
     script = (
         "import sys\n"
-        "import memory_vault.services.content_extraction\n"
-        "assert 'memory_vault.content.extraction.web' not in sys.modules\n"
-        "assert 'httpx' not in sys.modules\n"
+        "import memory_vault.content.urls\n"
+        "for name in (\n"
+        "    'httpx',\n"
+        "    'httpcore',\n"
+        "    'lxml',\n"
+        "    'sqlalchemy',\n"
+        "    'memory_vault.models',\n"
+        "    'memory_vault.services',\n"
+        "    'memory_vault.content.extraction.web',\n"
+        "):\n"
+        "    assert name not in sys.modules, name\n"
     )
     completed = _run_script(script)
     assert completed.returncode == 0, completed.stderr
@@ -72,24 +80,23 @@ def test_web_package_import_loads_no_orm_or_services() -> None:
     assert completed.returncode == 0, completed.stderr
 
 
-def test_services_content_extraction_does_not_wire_web_extractor() -> None:
-    module_file = memory_vault.__file__
-    assert module_file is not None
-    services_path = (
-        Path(module_file).resolve().parents[1]
-        / "memory_vault"
-        / "services"
-        / "content_extraction.py"
-    )
-    source = services_path.read_text(encoding="utf-8")
-
-    assert "content.extraction.web" not in source
-    assert "WebPageExtractor" not in source
-
+def test_services_content_extraction_wires_web_extractor() -> None:
+    from memory_vault.content.extraction import ExtractorType
+    from memory_vault.content.extraction.web import WebPageExtractor
     from memory_vault.models.knowledge_item import KnowledgeSourceType
     from memory_vault.services import content_extraction as services_module
 
-    assert set(services_module._EXTRACTORS) == {KnowledgeSourceType.TELEGRAM_MESSAGE}
+    assert set(services_module._EXTRACTORS) == {
+        KnowledgeSourceType.TELEGRAM_MESSAGE,
+        KnowledgeSourceType.URL,
+    }
+
+    web_extractor = services_module._EXTRACTORS[KnowledgeSourceType.URL]
+
+    assert isinstance(web_extractor, WebPageExtractor)
+    assert web_extractor.extractor_type is ExtractorType.WEB_PAGE
+    assert web_extractor.version == 1
+    assert set(services_module._INPUT_BUILDERS) == set(services_module._EXTRACTORS)
 
 
 def test_web_package_lazy_reexports_match_all() -> None:

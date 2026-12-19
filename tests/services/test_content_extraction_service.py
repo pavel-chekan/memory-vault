@@ -1,7 +1,7 @@
 import asyncio
 import uuid
 from dataclasses import dataclass
-from typing import Any, NoReturn
+from typing import Any, ClassVar, NoReturn
 
 import pytest
 from sqlalchemy import delete, func, select
@@ -18,7 +18,9 @@ from memory_vault.content.extraction import (
     TerminalExtractionError,
     TextExtractor,
     TextInput,
+    WebPageInput,
 )
+from memory_vault.content.extraction.web.errors import WEB_HOST_BLOCKED
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import (
     KnowledgeItem,
@@ -27,6 +29,7 @@ from memory_vault.models.knowledge_item import (
 )
 from memory_vault.models.user import User
 from memory_vault.repositories.content_extractions import ContentExtractionRepository
+from memory_vault.services import content_extraction as content_extraction_module
 from memory_vault.services.content_extraction import (
     ContentExtractionOutcome,
     ContentExtractionResult,
@@ -118,13 +121,37 @@ async def _get_terminal(
     session_factory: SessionFactory,
     *,
     item_id: uuid.UUID,
+    extractor_type: ExtractorType = ExtractorType.TEXT,
+    extractor_version: int = 1,
 ) -> ContentExtraction | None:
     async with session_factory() as session:
         return await ContentExtractionRepository(session).get_terminal(
             knowledge_item_id=item_id,
-            extractor_type=ExtractorType.TEXT,
-            extractor_version=1,
+            extractor_type=extractor_type,
+            extractor_version=extractor_version,
         )
+
+
+class _FakeWebExtractor:
+    extractor_type: ClassVar[ExtractorType] = ExtractorType.WEB_PAGE
+    version: ClassVar[int] = 1
+
+    def __init__(
+        self,
+        *,
+        result: ExtractionResult | None = None,
+        error: ExtractionError | None = None,
+    ) -> None:
+        self.result = result
+        self.error = error
+        self.inputs: list[WebPageInput] = []
+
+    async def extract(self, source: WebPageInput) -> ExtractionResult:
+        self.inputs.append(source)
+        if self.error is not None:
+            raise self.error
+        assert self.result is not None
+        return self.result
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,7 +435,6 @@ async def test_cancellation_persists_no_row(
 @pytest.mark.parametrize(
     "source_type",
     [
-        KnowledgeSourceType.URL,
         KnowledgeSourceType.PDF,
         KnowledgeSourceType.AUDIO,
     ],
@@ -443,6 +469,172 @@ async def test_unsupported_source_types_fail_terminally(
         assert source_type.value in row.error_message
         assert row.content is None
         assert row.content_hash is None
+    finally:
+        await _cleanup(session_factory, user_id=item.user_id)
+
+
+async def test_url_source_dispatches_to_web_extractor(
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = "https://example.com/page"
+    raw_content = "  Page   body "
+    extractor = _FakeWebExtractor(
+        result=ExtractionResult(
+            content=raw_content,
+            title="Page title",
+            metadata={"author": "Tester"},
+        )
+    )
+    monkeypatch.setitem(
+        content_extraction_module._EXTRACTORS,
+        KnowledgeSourceType.URL,
+        extractor,
+    )
+    item = await _create_item(
+        session_factory,
+        source_type=KnowledgeSourceType.URL,
+        content=url,
+        title=None,
+    )
+
+    try:
+        before = await _snapshot(session_factory, item_id=item.id)
+
+        async with session_factory() as session:
+            result = await ContentExtractionService(session).extract_for_item(item.id)
+
+        assert result.outcome is ContentExtractionOutcome.PERSISTED
+        assert result.status is ExtractionStatus.SUCCESS
+        assert extractor.inputs == [WebPageInput(url=url)]
+
+        row = await _get_terminal(
+            session_factory,
+            item_id=item.id,
+            extractor_type=ExtractorType.WEB_PAGE,
+        )
+
+        assert row is not None
+        normalized = normalize(raw_content)
+        assert row.status is ExtractionStatus.SUCCESS
+        assert row.extractor_type is ExtractorType.WEB_PAGE
+        assert row.extractor_version == 1
+        assert row.content == normalized.content
+        assert row.content_hash == normalized.content_hash
+        assert row.title == "Page title"
+        assert row.extraction_metadata == {"author": "Tester"}
+        assert row.empty_reason is None
+        assert await _snapshot(session_factory, item_id=item.id) == before
+    finally:
+        await _cleanup(session_factory, user_id=item.user_id)
+
+
+async def test_blocked_url_fails_terminally_with_real_web_extractor(
+    session_factory: SessionFactory,
+) -> None:
+    item = await _create_item(
+        session_factory,
+        source_type=KnowledgeSourceType.URL,
+        content="http://localhost/",
+        title=None,
+    )
+
+    try:
+        before = await _snapshot(session_factory, item_id=item.id)
+
+        # validate_url rejects the blocked host synchronously, before any DNS.
+        with pytest.raises(PermanentOutboxError) as exc_info:
+            async with session_factory() as session:
+                await ContentExtractionService(session).extract_for_item(item.id)
+
+        assert exc_info.value.code == WEB_HOST_BLOCKED
+
+        rows = await _rows(session_factory, item_id=item.id)
+
+        assert len(rows) == 1
+        row = rows[0]
+        assert row.status is ExtractionStatus.FAILED
+        assert row.extractor_type is ExtractorType.WEB_PAGE
+        assert row.extractor_version == 1
+        assert row.error_code == WEB_HOST_BLOCKED
+        assert row.content is None
+        assert row.content_hash is None
+        assert row.empty_reason is None
+        assert await _snapshot(session_factory, item_id=item.id) == before
+    finally:
+        await _cleanup(session_factory, user_id=item.user_id)
+
+
+async def test_url_retryable_error_persists_failed_row_and_reraises(
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extractor = _FakeWebExtractor(error=RetryableExtractionError("WEB_CONNECT_ERROR", "later"))
+    monkeypatch.setitem(
+        content_extraction_module._EXTRACTORS,
+        KnowledgeSourceType.URL,
+        extractor,
+    )
+    item = await _create_item(
+        session_factory,
+        source_type=KnowledgeSourceType.URL,
+        content="https://example.com/retry",
+        title=None,
+    )
+
+    try:
+        with pytest.raises(RetryableExtractionError) as exc_info:
+            async with session_factory() as session:
+                await ContentExtractionService(session).extract_for_item(item.id)
+
+        assert not isinstance(exc_info.value, PermanentOutboxError)
+        assert exc_info.value.code == "WEB_CONNECT_ERROR"
+        assert extractor.inputs == [WebPageInput(url="https://example.com/retry")]
+
+        rows = await _rows(session_factory, item_id=item.id)
+
+        assert len(rows) == 1
+        row = rows[0]
+        assert row.status is ExtractionStatus.FAILED
+        assert row.extractor_type is ExtractorType.WEB_PAGE
+        assert row.extractor_version == 1
+        assert row.error_code == "WEB_CONNECT_ERROR"
+        assert row.error_message == "later"
+    finally:
+        await _cleanup(session_factory, user_id=item.user_id)
+
+
+async def test_url_already_exists_short_circuits_without_calling_extractor(
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extractor = _FakeWebExtractor(
+        result=ExtractionResult(content="Page body", title=None, metadata={})
+    )
+    monkeypatch.setitem(
+        content_extraction_module._EXTRACTORS,
+        KnowledgeSourceType.URL,
+        extractor,
+    )
+    item = await _create_item(
+        session_factory,
+        source_type=KnowledgeSourceType.URL,
+        content="https://example.com/page",
+        title=None,
+    )
+
+    try:
+        async with session_factory() as session:
+            first = await ContentExtractionService(session).extract_for_item(item.id)
+        async with session_factory() as session:
+            second = await ContentExtractionService(session).extract_for_item(item.id)
+
+        assert first.outcome is ContentExtractionOutcome.PERSISTED
+        assert first.status is ExtractionStatus.SUCCESS
+        assert second.outcome is ContentExtractionOutcome.ALREADY_EXISTS
+        assert second.status is ExtractionStatus.SUCCESS
+        assert len(extractor.inputs) == 1
+        assert await _count_extractions(session_factory, item_id=item.id) == 1
     finally:
         await _cleanup(session_factory, user_id=item.user_id)
 

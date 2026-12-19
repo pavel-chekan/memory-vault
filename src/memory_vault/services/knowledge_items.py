@@ -5,6 +5,7 @@ from enum import StrEnum
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from memory_vault.content import normalize
+from memory_vault.content.urls import parse_url_only, url_source_id
 from memory_vault.models.knowledge_item import KnowledgeItem, KnowledgeSourceType
 from memory_vault.repositories.knowledge_items import KnowledgeItemRepository
 from memory_vault.repositories.outbox import OutboxRepository
@@ -54,9 +55,17 @@ class KnowledgeItemService:
         session closes.
         """
         async with self.session.begin():
-            return await self._create(source)
+            return await self._create(
+                source,
+                enqueue_extraction=source.source_type is KnowledgeSourceType.TELEGRAM_MESSAGE,
+            )
 
-    async def _create(self, source: KnowledgeSourceInput) -> KnowledgeItemCreationResult:
+    async def _create(
+        self,
+        source: KnowledgeSourceInput,
+        *,
+        enqueue_extraction: bool,
+    ) -> KnowledgeItemCreationResult:
         existing = await self.knowledge_items.get_by_source(
             user_id=source.user_id,
             source_type=source.source_type,
@@ -84,7 +93,7 @@ class KnowledgeItemService:
         )
 
         if item is not None:
-            if source.source_type is KnowledgeSourceType.TELEGRAM_MESSAGE:
+            if enqueue_extraction:
                 await self.outbox.create(
                     event_type=EXTRACTION_REQUESTED_EVENT_TYPE,
                     aggregate_type=KNOWLEDGE_ITEM_AGGREGATE_TYPE,
@@ -123,11 +132,26 @@ class KnowledgeItemService:
             if message is None:
                 return KnowledgeItemCreationResult(KnowledgeItemOutcome.MESSAGE_MISSING)
 
+            canonical_url = parse_url_only(message.text)
+
+            if canonical_url is not None:
+                return await self._create(
+                    KnowledgeSourceInput(
+                        user_id=message.user_id,
+                        source_type=KnowledgeSourceType.URL,
+                        source_id=url_source_id(message.user_id, canonical_url),
+                        text=canonical_url,
+                        title=None,
+                    ),
+                    enqueue_extraction=True,
+                )
+
             return await self._create(
                 KnowledgeSourceInput(
                     user_id=message.user_id,
                     source_type=KnowledgeSourceType.TELEGRAM_MESSAGE,
                     source_id=message.id,
                     text=message.text,
-                )
+                ),
+                enqueue_extraction=True,
             )
