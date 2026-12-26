@@ -1,21 +1,21 @@
+from pathlib import Path
+from typing import Any
+
 import pytest
 from pydantic import SecretStr, ValidationError
 
 from memory_vault.config import Settings
 
 
-def _make_settings(**overrides: float) -> Settings:
-    if "outbox_shutdown_timeout_seconds" in overrides:
-        return Settings(
-            postgres_password=SecretStr("secret"),
-            telegram_bot_token=SecretStr("token"),
-            outbox_shutdown_timeout_seconds=overrides["outbox_shutdown_timeout_seconds"],
-        )
-
-    return Settings(
-        postgres_password=SecretStr("secret"),
-        telegram_bot_token=SecretStr("token"),
-    )
+def _make_settings(**overrides: Any) -> Settings:
+    values: dict[str, Any] = {
+        "postgres_password": SecretStr("secret"),
+        "telegram_bot_token": SecretStr("token"),
+        "storage_access_key": SecretStr("access-key"),
+        "storage_secret_key": SecretStr("secret-key"),
+    }
+    values.update(overrides)
+    return Settings(_env_file=None, **values)
 
 
 def test_outbox_shutdown_timeout_defaults_to_positive_value() -> None:
@@ -34,3 +34,151 @@ def test_outbox_shutdown_timeout_accepts_positive_value() -> None:
 def test_outbox_shutdown_timeout_rejects_non_positive_values(value: float) -> None:
     with pytest.raises(ValidationError):
         _make_settings(outbox_shutdown_timeout_seconds=value)
+
+
+def test_storage_defaults() -> None:
+    settings = _make_settings()
+
+    assert settings.storage_endpoint_url == "http://localhost:9000"
+    assert settings.storage_bucket == "memory-vault"
+    assert settings.storage_region == "us-east-1"
+    assert settings.storage_use_path_style is True
+    assert settings.storage_connect_timeout_seconds == 5.0
+    assert settings.storage_read_timeout_seconds == 30.0
+    assert settings.storage_max_attempts == 3
+    assert settings.storage_max_object_bytes == 20 * 1024 * 1024
+    assert settings.storage_presign_ttl_seconds == 300
+    assert settings.storage_ensure_bucket is True
+    assert settings.storage_temp_dir is None
+
+
+def test_storage_credentials_are_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Settings also reads process env vars and a local .env; isolate from both.
+    monkeypatch.delenv("STORAGE_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("STORAGE_SECRET_KEY", raising=False)
+    base: dict[str, Any] = {
+        "postgres_password": SecretStr("secret"),
+        "telegram_bot_token": SecretStr("token"),
+    }
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            **base,
+            storage_secret_key=SecretStr("secret-key"),
+        )
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            **base,
+            storage_access_key=SecretStr("access-key"),
+        )
+
+
+def test_storage_credentials_are_required_ignores_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / ".env").write_text(
+        "STORAGE_ACCESS_KEY=from-dotenv\nSTORAGE_SECRET_KEY=from-dotenv\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("STORAGE_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("STORAGE_SECRET_KEY", raising=False)
+    base: dict[str, Any] = {
+        "postgres_password": SecretStr("secret"),
+        "telegram_bot_token": SecretStr("token"),
+    }
+
+    # Sanity check documenting the .env leak this isolation guards against:
+    # without _env_file=None the cwd .env satisfies both required fields.
+    leaked = Settings(**base)
+    assert leaked.storage_access_key.get_secret_value() == "from-dotenv"
+    assert leaked.storage_secret_key.get_secret_value() == "from-dotenv"
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            **base,
+            storage_secret_key=SecretStr("secret-key"),
+        )
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            **base,
+            storage_access_key=SecretStr("access-key"),
+        )
+
+
+def test_storage_credentials_are_not_logged() -> None:
+    settings = _make_settings()
+
+    assert settings.storage_access_key.get_secret_value() == "access-key"
+    assert "secret-key" not in repr(settings)
+
+
+def test_storage_max_object_bytes_accepts_exact_limit() -> None:
+    settings = _make_settings(storage_max_object_bytes=20 * 1024 * 1024)
+
+    assert settings.storage_max_object_bytes == 20 * 1024 * 1024
+
+
+@pytest.mark.parametrize("value", [0, -1, 20 * 1024 * 1024 + 1])
+def test_storage_max_object_bytes_rejects_out_of_bounds(value: int) -> None:
+    with pytest.raises(ValidationError):
+        _make_settings(storage_max_object_bytes=value)
+
+
+@pytest.mark.parametrize("value", [1, 3600])
+def test_storage_presign_ttl_accepts_bounds(value: int) -> None:
+    settings = _make_settings(storage_presign_ttl_seconds=value)
+
+    assert settings.storage_presign_ttl_seconds == value
+
+
+@pytest.mark.parametrize("value", [0, -1, 3601])
+def test_storage_presign_ttl_rejects_out_of_bounds(value: int) -> None:
+    with pytest.raises(ValidationError):
+        _make_settings(storage_presign_ttl_seconds=value)
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_storage_timeouts_reject_non_positive_values(value: float) -> None:
+    with pytest.raises(ValidationError):
+        _make_settings(storage_connect_timeout_seconds=value)
+
+    with pytest.raises(ValidationError):
+        _make_settings(storage_read_timeout_seconds=value)
+
+
+@pytest.mark.parametrize("value", [0, 11])
+def test_storage_max_attempts_bounds(value: int) -> None:
+    with pytest.raises(ValidationError):
+        _make_settings(storage_max_attempts=value)
+
+
+def test_telegram_download_timeout_defaults_to_60() -> None:
+    settings = _make_settings()
+
+    assert settings.telegram_download_timeout_seconds == 60
+
+
+@pytest.mark.parametrize("value", [1, 600])
+def test_telegram_download_timeout_accepts_bounds(value: int) -> None:
+    settings = _make_settings(telegram_download_timeout_seconds=value)
+
+    assert settings.telegram_download_timeout_seconds == value
+
+
+@pytest.mark.parametrize("value", [0, -1, 601])
+def test_telegram_download_timeout_rejects_out_of_bounds(value: int) -> None:
+    with pytest.raises(ValidationError):
+        _make_settings(telegram_download_timeout_seconds=value)
+
+
+def test_storage_temp_dir_accepts_path_string() -> None:
+    settings = _make_settings(storage_temp_dir="/var/tmp/memory-vault")
+
+    assert settings.storage_temp_dir == Path("/var/tmp/memory-vault")

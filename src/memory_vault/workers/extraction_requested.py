@@ -9,6 +9,7 @@ marked failed without retries. No broad exception handling is allowed here.
 
 import logging
 import uuid
+from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -18,6 +19,7 @@ from memory_vault.services.content_extraction import (
     ContentExtractionService,
 )
 from memory_vault.services.outbox import PermanentOutboxError
+from memory_vault.storage.protocol import ObjectStorage
 from memory_vault.workers.outbox_worker import OutboxEventHandler
 
 logger = logging.getLogger(__name__)
@@ -54,12 +56,19 @@ def _knowledge_item_id(event: OutboxEvent) -> uuid.UUID:
 
 def create_extraction_requested_handler(
     session_factory: async_sessionmaker[AsyncSession],
+    *,
+    storage: ObjectStorage | None = None,
+    temp_dir: Path | None = None,
 ) -> OutboxEventHandler:
     async def handle_extraction_requested(event: OutboxEvent) -> None:
         item_id = _knowledge_item_id(event)
 
         async with session_factory(expire_on_commit=False) as session:
-            result = await ContentExtractionService(session).extract_for_item(item_id)
+            result = await ContentExtractionService(
+                session,
+                storage=storage,
+                temp_dir=temp_dir,
+            ).extract_for_item(item_id)
 
         if result.outcome is ContentExtractionOutcome.PERSISTED:
             logger.info(

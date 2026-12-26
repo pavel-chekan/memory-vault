@@ -9,6 +9,8 @@ import pytest_asyncio
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from fakes.storage import FakeObjectStorage
+from fakes.telegram import FakeTelegramFileDownloader
 from memory_vault.content import normalize
 from memory_vault.content.extraction import (
     ExtractionStatus,
@@ -36,6 +38,7 @@ from memory_vault.workers.outbox_worker import OutboxWorker
 
 SessionFactory = async_sessionmaker[AsyncSession]
 HANDLER_LOGGER = "memory_vault.workers.extraction_requested"
+MAX_OBJECT_BYTES = 20 * 1024 * 1024
 
 
 def _unique_telegram_id() -> int:
@@ -213,7 +216,12 @@ def _worker(
 ) -> OutboxWorker:
     return OutboxWorker(
         harness.session_factory,
-        handlers=create_outbox_handlers(harness.session_factory),
+        handlers=create_outbox_handlers(
+            harness.session_factory,
+            storage=FakeObjectStorage(),
+            telegram_downloader=FakeTelegramFileDownloader(),
+            max_object_bytes=MAX_OBJECT_BYTES,
+        ),
         worker_id="extraction-worker",
         batch_size=batch_size,
         lease_duration_seconds=60,

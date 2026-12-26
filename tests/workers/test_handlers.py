@@ -10,6 +10,8 @@ import pytest_asyncio
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from fakes.storage import FakeObjectStorage
+from fakes.telegram import FakeTelegramFileDownloader
 from memory_vault.content import normalize
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import KnowledgeItem
@@ -30,12 +32,23 @@ from memory_vault.services.saved_messages import (
     SAVED_MESSAGE_AGGREGATE_TYPE,
     SavedMessageService,
 )
+from memory_vault.services.source_files import SOURCE_FILE_RECEIVED_EVENT_TYPE
 from memory_vault.workers.handlers import create_outbox_handlers
 from memory_vault.workers.message_received import create_message_received_handler
 from memory_vault.workers.outbox_worker import OutboxWorker
 
 SessionFactory = async_sessionmaker[AsyncSession]
 HANDLER_LOGGER = "memory_vault.workers.message_received"
+MAX_OBJECT_BYTES = 20 * 1024 * 1024
+
+
+def _handlers(harness: HandlerHarness) -> dict[str, Any]:
+    return create_outbox_handlers(
+        harness.session_factory,
+        storage=FakeObjectStorage(),
+        telegram_downloader=FakeTelegramFileDownloader(),
+        max_object_bytes=MAX_OBJECT_BYTES,
+    )
 
 
 def _unique_telegram_id() -> int:
@@ -252,10 +265,11 @@ def _worker(
 async def test_registry_registers_all_handlers(
     handlers: HandlerHarness,
 ) -> None:
-    registry = create_outbox_handlers(handlers.session_factory)
+    registry = _handlers(handlers)
 
     assert set(registry) == {
         MESSAGE_RECEIVED_EVENT_TYPE,
+        SOURCE_FILE_RECEIVED_EVENT_TYPE,
         EXTRACTION_REQUESTED_EVENT_TYPE,
     }
     assert callable(registry[MESSAGE_RECEIVED_EVENT_TYPE])
@@ -270,7 +284,7 @@ async def test_worker_processes_saved_message_and_creates_item(
     message = await handlers.save_message(text="remember the milk")
     event = await handlers.event_for(message.id)
 
-    worker = _worker(handlers, create_outbox_handlers(handlers.session_factory))
+    worker = _worker(handlers, _handlers(handlers))
 
     processed = await asyncio.wait_for(worker.run_once(), timeout=5)
 
@@ -350,7 +364,7 @@ async def test_missing_saved_message_is_logged_and_completed(
         payload={"saved_message_id": str(message_id)},
     )
 
-    worker = _worker(handlers, create_outbox_handlers(handlers.session_factory))
+    worker = _worker(handlers, _handlers(handlers))
 
     await asyncio.wait_for(worker.run_once(), timeout=5)
 
@@ -382,7 +396,7 @@ async def test_malformed_payload_fails_event(
         payload=payload,
     )
 
-    worker = _worker(handlers, create_outbox_handlers(handlers.session_factory))
+    worker = _worker(handlers, _handlers(handlers))
 
     await asyncio.wait_for(worker.run_once(), timeout=5)
 
@@ -410,7 +424,7 @@ async def test_non_object_payload_fails_event(
         payload=payload,
     )
 
-    worker = _worker(handlers, create_outbox_handlers(handlers.session_factory))
+    worker = _worker(handlers, _handlers(handlers))
 
     await asyncio.wait_for(worker.run_once(), timeout=5)
 
@@ -431,7 +445,7 @@ async def test_payload_and_aggregate_mismatch_fails_event(
         payload={"saved_message_id": str(message_id)},
     )
 
-    worker = _worker(handlers, create_outbox_handlers(handlers.session_factory))
+    worker = _worker(handlers, _handlers(handlers))
 
     await asyncio.wait_for(worker.run_once(), timeout=5)
 
@@ -474,7 +488,7 @@ async def test_empty_message_is_processed_without_item(
     message = await handlers.save_message(text="   ")
     event = await handlers.event_for(message.id)
 
-    worker = _worker(handlers, create_outbox_handlers(handlers.session_factory))
+    worker = _worker(handlers, _handlers(handlers))
 
     processed = await asyncio.wait_for(worker.run_once(), timeout=5)
 
@@ -513,7 +527,7 @@ async def test_handler_database_failure_marks_event_failed(
 
     worker = _worker(
         handlers,
-        create_outbox_handlers(handlers.session_factory),
+        _handlers(handlers),
         max_attempts=1,
     )
 
@@ -540,7 +554,7 @@ async def test_two_events_for_one_message_create_one_item(
         payload={"saved_message_id": str(message.id)},
     )
 
-    worker = _worker(handlers, create_outbox_handlers(handlers.session_factory))
+    worker = _worker(handlers, _handlers(handlers))
 
     processed = await asyncio.wait_for(worker.run_once(), timeout=5)
 

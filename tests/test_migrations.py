@@ -190,6 +190,70 @@ async def _reflect_content_extractions(scratch_db: str) -> dict[str, Any]:
         await connection.close()
 
 
+async def _reflect_source_files(scratch_db: str) -> dict[str, Any]:
+    app_settings = get_settings()
+    connection = await _connect_to(app_settings, database=scratch_db)
+    try:
+        columns = await connection.fetch(
+            """
+            SELECT column_name, is_nullable, column_default, data_type
+            FROM information_schema.columns
+            WHERE table_name = 'source_files'
+            """
+        )
+        fk_targets = await connection.fetch(
+            """
+            SELECT con.conname, rel.relname AS referred_table,
+                   pg_get_constraintdef(con.oid) AS definition,
+                   (SELECT string_agg(att.attname, ',')
+                    FROM unnest(con.conkey) AS k(attnum)
+                    JOIN pg_attribute att
+                    ON att.attrelid = con.conrelid AND att.attnum = k.attnum) AS constrained_cols
+            FROM pg_constraint con
+            JOIN pg_class rel ON rel.oid = con.confrelid
+            JOIN pg_class source ON source.oid = con.conrelid
+            WHERE source.relname = 'source_files' AND con.contype = 'f'
+            """
+        )
+        checks = await connection.fetch(
+            """
+            SELECT con.conname, pg_get_constraintdef(con.oid) AS definition
+            FROM pg_constraint con
+            WHERE con.conrelid = 'source_files'::regclass
+              AND con.contype = 'c'
+            """
+        )
+        uniques = await connection.fetch(
+            """
+            SELECT c.conname,
+                   (SELECT string_agg(att.attname, ',')
+                    FROM pg_attribute att
+                    WHERE att.attrelid = 'source_files'::regclass
+                      AND att.attnum = ANY(c.conkey)
+                      AND NOT att.attisdropped) AS columns
+            FROM pg_constraint c
+            WHERE c.conrelid = 'source_files'::regclass
+              AND c.contype = 'u'
+            """
+        )
+        indexes = await connection.fetch(
+            """
+            SELECT indexname, indexdef
+            FROM pg_indexes
+            WHERE tablename = 'source_files'
+            """
+        )
+        return {
+            "columns": {row["column_name"]: row for row in columns},
+            "fks": {row["conname"]: row for row in fk_targets},
+            "checks": {row["conname"]: row["definition"] for row in checks},
+            "uniques": {row["conname"]: row["columns"] for row in uniques},
+            "indexes": {row["indexname"]: row["indexdef"] for row in indexes},
+        }
+    finally:
+        await connection.close()
+
+
 def _assert_patched(scratch_db: str, app_db: str) -> None:
     """Assert the patched settings point at the scratch DB, never at app/test DB."""
     settings = memory_vault_config_get_settings()
@@ -302,6 +366,7 @@ def test_migration_upgrade_downgrade_reupgrade_and_reflect() -> None:
 
         reflection = asyncio.run(_reflect_knowledge_items(scratch_db))
         extraction_reflection = asyncio.run(_reflect_content_extractions(scratch_db))
+        source_file_reflection = asyncio.run(_reflect_source_files(scratch_db))
     finally:
         monkeypatch.undo()
         asyncio.run(_drop_scratch(scratch_db))
@@ -393,3 +458,99 @@ def test_migration_upgrade_downgrade_reupgrade_and_reflect() -> None:
     item_index = extraction_indexes["ix_content_extractions_knowledge_item_id"]
     assert "knowledge_item_id" in item_index
     assert "UNIQUE" not in item_index.upper()
+
+    source_file_columns = source_file_reflection["columns"]
+
+    for column_name in (
+        "id",
+        "user_id",
+        "telegram_update_id",
+        "telegram_chat_id",
+        "telegram_message_id",
+        "telegram_file_id",
+        "telegram_file_unique_id",
+        "storage_key",
+        "status",
+        "created_at",
+        "updated_at",
+    ):
+        assert source_file_columns[column_name]["is_nullable"] == "NO", column_name
+
+    for column_name in (
+        "original_filename",
+        "declared_mime_type",
+        "declared_size_bytes",
+        "detected_mime_type",
+        "actual_size_bytes",
+        "sha256",
+        "error_code",
+        "error_message",
+    ):
+        assert source_file_columns[column_name]["is_nullable"] == "YES", column_name
+
+    assert "PENDING" in str(source_file_columns["status"]["column_default"])
+    assert source_file_columns["sha256"]["data_type"] == "character varying"
+
+    source_file_fks = source_file_reflection["fks"]
+    assert len(source_file_fks) == 1, source_file_fks
+    source_file_fk = next(iter(source_file_fks.values()))
+    assert source_file_fk["referred_table"] == "users"
+    assert source_file_fk["constrained_cols"] == "user_id"
+    assert "ON DELETE CASCADE" in str(source_file_fk["definition"]).upper()
+
+    source_file_checks = source_file_reflection["checks"]
+    status_constraint = source_file_checks["ck_source_files_source_file_status"]
+    assert set(re.findall(r"'([^']+)'", status_constraint)) == {
+        "PENDING",
+        "STORED",
+        "FAILED",
+    }
+
+    for constraint_name in (
+        "declared_size_valid",
+        "actual_size_valid",
+        "sha256_valid",
+        "stored_consistency",
+        "failed_has_error_code",
+        "errors_only_when_failed",
+        "failed_is_empty",
+        "pending_is_empty",
+        "storage_key_non_empty",
+    ):
+        assert f"ck_source_files_{constraint_name}" in source_file_checks
+
+    failed_is_empty = source_file_checks["ck_source_files_failed_is_empty"]
+    assert "sha256 IS NULL" in failed_is_empty
+    assert "actual_size_bytes IS NULL" in failed_is_empty
+    assert "detected_mime_type IS NULL" in failed_is_empty
+    assert "2147483648" in source_file_checks["ck_source_files_declared_size_valid"]
+    assert "20971520" in source_file_checks["ck_source_files_actual_size_valid"]
+
+    source_file_uniques = source_file_reflection["uniques"]
+    assert len(source_file_uniques) == 3, source_file_uniques
+    assert set(source_file_uniques["uq_source_files_telegram_update_id"].split(",")) == {
+        "telegram_update_id"
+    }
+    assert set(source_file_uniques["uq_source_files_chat_message"].split(",")) == {
+        "telegram_chat_id",
+        "telegram_message_id",
+    }
+    assert set(source_file_uniques["uq_source_files_storage_key"].split(",")) == {"storage_key"}
+
+    source_file_indexes = source_file_reflection["indexes"]
+
+    created_index = source_file_indexes["ix_source_files_user_id_created_at"]
+    assert "user_id" in created_index
+    assert "created_at" in created_index
+    assert "UNIQUE INDEX" not in created_index.upper()
+
+    unique_id_index = source_file_indexes["ix_source_files_user_id_telegram_file_unique_id"]
+    assert "user_id" in unique_id_index
+    assert "telegram_file_unique_id" in unique_id_index
+    assert "UNIQUE INDEX" not in unique_id_index.upper()
+
+    pending_index = source_file_indexes["ix_source_files_pending_updated_at"]
+    assert "updated_at" in pending_index
+    assert "WHERE" in pending_index.upper()
+    assert "PENDING" in pending_index
+    assert "UNIQUE INDEX" not in pending_index.upper()

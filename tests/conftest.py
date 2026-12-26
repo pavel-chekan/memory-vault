@@ -18,6 +18,12 @@ from memory_vault.config import Settings, get_settings
 from memory_vault.database import create_database_url
 from memory_vault.models import Base
 
+# Storage credentials are required settings (no insecure defaults). The default
+# test suite never talks to a real object store, so provide dummy credentials
+# before any settings read happens.
+os.environ.setdefault("STORAGE_ACCESS_KEY", "test-access-key")
+os.environ.setdefault("STORAGE_SECRET_KEY", "test-secret-key")
+
 TEST_DATABASE_ENV = "POSTGRES_TEST_DB"
 DEFAULT_TEST_DATABASE = "memory_vault_test"
 

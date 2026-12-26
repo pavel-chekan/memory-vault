@@ -27,7 +27,9 @@ PDF exception taxonomy:
   That is terminal and gets its own code, ``PDF_LIMIT_REACHED``.
 - Any other ``PyPdfError`` is a parse/structure problem: terminal
   ``CORRUPTED_PDF``.
-- ``MemoryError`` is the only retryable PDF failure (``PDF_MEMORY``).
+- ``MemoryError`` is retryable (``PDF_MEMORY``).
+- Local file I/O errors while reading a stored temp file are retryable with
+  the dedicated code ``PDF_IO_ERROR``.
 - Genuine programming errors (e.g. ``RuntimeError``) are not disguised as
   document corruption and propagate unchanged.
 
@@ -43,7 +45,9 @@ pages, instead of duplicating page text in metadata.
 import asyncio
 import datetime
 import io
-from typing import ClassVar, TypedDict
+import os
+from pathlib import Path
+from typing import BinaryIO, ClassVar, TypedDict
 
 from pypdf import PasswordType, PdfReader
 from pypdf.errors import LimitReachedError, PyPdfError
@@ -58,6 +62,7 @@ from memory_vault.content.extraction.types import (
     ExtractionResult,
     ExtractorType,
     PdfInput,
+    StoredPdfInput,
 )
 
 MAX_PDF_BYTES = 20 * 1024 * 1024
@@ -83,20 +88,31 @@ class PdfExtractor:
     extractor_type: ClassVar[ExtractorType] = ExtractorType.PDF
     version: ClassVar[int] = 1
 
-    async def extract(self, source: PdfInput) -> ExtractionResult | EmptyExtractionResult:
+    async def extract(
+        self,
+        source: PdfInput | StoredPdfInput,
+    ) -> ExtractionResult | EmptyExtractionResult:
         """Validate, parse and extract PDF text; raise terminal errors on failure."""
-        data = source.data
+        if isinstance(source, StoredPdfInput):
+            extracted = await asyncio.to_thread(
+                self._parse_and_extract_stored,
+                source.path,
+                source.size_bytes,
+                source.filename,
+            )
+        else:
+            data = source.data
 
-        if data.startswith(_BOM_PREFIX):
-            data = data[len(_BOM_PREFIX) :]
+            if data.startswith(_BOM_PREFIX):
+                data = data[len(_BOM_PREFIX) :]
 
-        if len(data) < len(_PDF_SIGNATURE) or not data.startswith(_PDF_SIGNATURE):
-            raise TerminalExtractionError("PDF_SIGNATURE_INVALID", "missing %PDF- signature")
+            if len(data) < len(_PDF_SIGNATURE) or not data.startswith(_PDF_SIGNATURE):
+                raise TerminalExtractionError("PDF_SIGNATURE_INVALID", "missing %PDF- signature")
 
-        if len(data) > MAX_PDF_BYTES:
-            raise TerminalExtractionError("PDF_TOO_LARGE", "PDF exceeds MAX_PDF_BYTES")
+            if len(data) > MAX_PDF_BYTES:
+                raise TerminalExtractionError("PDF_TOO_LARGE", "PDF exceeds MAX_PDF_BYTES")
 
-        extracted = await asyncio.to_thread(self._parse_and_extract, data, source.filename)
+            extracted = await asyncio.to_thread(self._parse_and_extract, data, source.filename)
 
         if not extracted["pages"]:
             return EmptyExtractionResult("NO_TEXT_LAYER", {"page_count": extracted["page_count"]})
@@ -108,42 +124,9 @@ class PdfExtractor:
         )
 
     def _parse_and_extract(self, data: bytes, filename: str | None) -> _Extracted:
-        """Parse and extract in a worker thread; return plain values only."""
+        """Parse and extract in-memory bytes in a worker thread."""
         try:
-            reader = self._open_reader(data)
-
-            if reader.is_encrypted and reader.decrypt("") == PasswordType.NOT_DECRYPTED:
-                raise TerminalExtractionError("ENCRYPTED_PDF", "empty-password decryption failed")
-
-            page_count = len(reader.pages)
-            if page_count > MAX_PDF_PAGES:
-                raise TerminalExtractionError("PDF_PAGE_LIMIT", "PDF exceeds MAX_PDF_PAGES")
-
-            pages: list[dict[str, int]] = []
-            parts: list[str] = []
-            offset = 0
-            for index, page in enumerate(reader.pages):
-                text = normalize(page.extract_text() or "").content
-                if not text:
-                    continue
-                start = offset
-                parts.append(text)
-                offset = start + len(text) + len("\n\n")
-                pages.append({"page_number": index + 1, "start": start, "end": start + len(text)})
-
-            values = self._read_metadata_safely(reader)
-            metadata: dict[str, object] = {"page_count": page_count, "pages": pages}
-            for key, value in values.items():
-                if key != "title":
-                    metadata[key] = value
-
-            return {
-                "content": "\n\n".join(parts),
-                "title": values.get("title") or self._filename_title(filename),
-                "metadata": metadata,
-                "page_count": page_count,
-                "pages": pages,
-            }
+            return self._extract_reader(self._open_reader(io.BytesIO(data)), filename)
         except TerminalExtractionError:
             raise
         except MemoryError as exc:
@@ -155,8 +138,85 @@ class PdfExtractor:
         except NotImplementedError as exc:
             raise TerminalExtractionError("UNSUPPORTED_PDF", str(exc)) from exc
 
+    def _parse_and_extract_stored(
+        self,
+        path: Path,
+        declared_size: int,
+        filename: str | None,
+    ) -> _Extracted:
+        """Open, validate and parse a stored file inside a worker thread.
+
+        The file handle is opened, read and closed entirely in the worker
+        thread so the event loop never performs blocking file I/O. Integrity
+        (size and SHA-256) was already verified by the caller while spooling;
+        this method checks the size limit and ``%PDF-`` signature only.
+        """
+        try:
+            with path.open("rb") as handle:
+                actual_size = os.fstat(handle.fileno()).st_size
+                if declared_size > MAX_PDF_BYTES or actual_size > MAX_PDF_BYTES:
+                    raise TerminalExtractionError("PDF_TOO_LARGE", "PDF exceeds MAX_PDF_BYTES")
+
+                head = handle.read(len(_BOM_PREFIX) + len(_PDF_SIGNATURE))
+                if head.startswith(_BOM_PREFIX):
+                    head = head[len(_BOM_PREFIX) :]
+                if len(head) < len(_PDF_SIGNATURE) or not head.startswith(_PDF_SIGNATURE):
+                    raise TerminalExtractionError(
+                        "PDF_SIGNATURE_INVALID", "missing %PDF- signature"
+                    )
+
+                handle.seek(0)
+                return self._extract_reader(self._open_reader(handle), filename)
+        except TerminalExtractionError:
+            raise
+        except MemoryError as exc:
+            raise RetryableExtractionError("PDF_MEMORY", str(exc)) from exc
+        except LimitReachedError as exc:
+            raise TerminalExtractionError("PDF_LIMIT_REACHED", str(exc)) from exc
+        except (PyPdfError, ValueError, KeyError, IndexError, TypeError) as exc:
+            raise TerminalExtractionError("CORRUPTED_PDF", str(exc)) from exc
+        except NotImplementedError as exc:
+            raise TerminalExtractionError("UNSUPPORTED_PDF", str(exc)) from exc
+        except OSError as exc:
+            raise RetryableExtractionError("PDF_IO_ERROR", str(exc)) from exc
+
+    def _extract_reader(self, reader: PdfReader, filename: str | None) -> _Extracted:
+        """Extract text and metadata from an already-open reader."""
+        if reader.is_encrypted and reader.decrypt("") == PasswordType.NOT_DECRYPTED:
+            raise TerminalExtractionError("ENCRYPTED_PDF", "empty-password decryption failed")
+
+        page_count = len(reader.pages)
+        if page_count > MAX_PDF_PAGES:
+            raise TerminalExtractionError("PDF_PAGE_LIMIT", "PDF exceeds MAX_PDF_PAGES")
+
+        pages: list[dict[str, int]] = []
+        parts: list[str] = []
+        offset = 0
+        for index, page in enumerate(reader.pages):
+            text = normalize(page.extract_text() or "").content
+            if not text:
+                continue
+            start = offset
+            parts.append(text)
+            offset = start + len(text) + len("\n\n")
+            pages.append({"page_number": index + 1, "start": start, "end": start + len(text)})
+
+        values = self._read_metadata_safely(reader)
+        metadata: dict[str, object] = {"page_count": page_count, "pages": pages}
+        for key, value in values.items():
+            if key != "title":
+                metadata[key] = value
+
+        return {
+            "content": "\n\n".join(parts),
+            "title": values.get("title") or self._filename_title(filename),
+            "metadata": metadata,
+            "page_count": page_count,
+            "pages": pages,
+        }
+
     @staticmethod
-    def _open_reader(data: bytes) -> PdfReader:
+    def _open_reader(stream: BinaryIO) -> PdfReader:
         """Construct a reader, mapping pypdf's NotImplementedError to UNSUPPORTED_PDF.
 
         pypdf raises ``NotImplementedError`` both for unsupported stream filters
@@ -166,7 +226,7 @@ class PdfExtractor:
         failed empty-password decryption).
         """
         try:
-            return PdfReader(io.BytesIO(data))
+            return PdfReader(stream)
         except NotImplementedError as exc:
             raise TerminalExtractionError("UNSUPPORTED_PDF", str(exc)) from exc
 

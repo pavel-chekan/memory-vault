@@ -1,7 +1,10 @@
 import asyncio
 import logging
+import os
+import tempfile
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
+from pathlib import Path
 from typing import Annotated
 
 from aiogram import Bot, Dispatcher
@@ -15,8 +18,12 @@ from sqlalchemy.ext.asyncio import (
 
 from memory_vault.api.routes.users import router as users_router
 from memory_vault.bot.dispatcher import create_dispatcher
+from memory_vault.bot.file_downloader import AiogramFileDownloader
 from memory_vault.config import get_settings
 from memory_vault.database import create_database_url, get_session
+from memory_vault.storage.errors import StorageConfigurationError
+from memory_vault.storage.protocol import ObjectStorage
+from memory_vault.storage.s3 import create_object_storage
 from memory_vault.workers.handlers import create_outbox_handlers
 from memory_vault.workers.outbox_worker import OutboxWorker
 
@@ -137,6 +144,39 @@ async def _supervise_outbox_worker(worker: OutboxWorker) -> None:
         return
 
 
+def _prepare_storage_temp_dir(temp_dir: Path | None) -> Path | None:
+    """Create/validate the configured temp dir; fail clearly if unusable."""
+    if temp_dir is None:
+        return None
+
+    try:
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        if not temp_dir.is_dir():
+            raise NotADirectoryError(str(temp_dir))
+        fd, probe_path = tempfile.mkstemp(
+            prefix=".memory-vault-write-test-",
+            dir=temp_dir,
+        )
+    except OSError as exc:
+        raise StorageConfigurationError(
+            f"storage_temp_dir {temp_dir!s} is not usable: {type(exc).__name__}"
+        ) from exc
+
+    try:
+        os.close(fd)
+    except OSError as exc:
+        raise StorageConfigurationError(
+            f"storage_temp_dir {temp_dir!s} is not usable: {type(exc).__name__}"
+        ) from exc
+    finally:
+        try:
+            os.unlink(probe_path)
+        except OSError:
+            pass
+
+    return temp_dir
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
@@ -159,24 +199,47 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     polling_task: asyncio.Task[None] | None = None
     outbox_worker: OutboxWorker | None = None
     outbox_task: asyncio.Task[None] | None = None
+    storage_context: AbstractAsyncContextManager[ObjectStorage] | None = None
 
     # Everything that can fail at startup lives inside the try/finally, so a
     # misconfigured worker (or any other startup error) still disposes the
-    # engine and closes the bot session.
+    # engine, closes the bot session and closes the storage client.
     try:
+        bot = Bot(token=settings.telegram_bot_token.get_secret_value())
+        dispatcher = create_dispatcher(session_factory)
+
         if settings.outbox_worker_enabled:
+            temp_dir = await asyncio.to_thread(
+                _prepare_storage_temp_dir,
+                settings.storage_temp_dir,
+            )
+
+            storage_manager = create_object_storage(settings)
+            storage = await storage_manager.__aenter__()
+            storage_context = storage_manager
+
+            if settings.storage_ensure_bucket:
+                await storage.ensure_bucket()
+
+            downloader = AiogramFileDownloader(
+                bot,
+                timeout_seconds=settings.telegram_download_timeout_seconds,
+            )
             outbox_worker = OutboxWorker(
                 session_factory,
-                handlers=create_outbox_handlers(session_factory),
+                handlers=create_outbox_handlers(
+                    session_factory,
+                    storage=storage,
+                    telegram_downloader=downloader,
+                    max_object_bytes=settings.storage_max_object_bytes,
+                    temp_dir=temp_dir,
+                ),
                 batch_size=settings.outbox_batch_size,
                 lease_duration_seconds=settings.outbox_lease_duration_seconds,
                 heartbeat_interval_seconds=settings.outbox_heartbeat_interval_seconds,
                 handler_timeout_seconds=settings.outbox_handler_timeout_seconds,
                 poll_interval=settings.outbox_poll_interval,
             )
-
-        bot = Bot(token=settings.telegram_bot_token.get_secret_value())
-        dispatcher = create_dispatcher(session_factory)
 
         polling_task = asyncio.create_task(
             dispatcher.start_polling(
@@ -217,7 +280,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                         if bot is not None:
                             await bot.session.close()
                     finally:
-                        await engine.dispose()
+                        try:
+                            if storage_context is not None:
+                                await storage_context.__aexit__(None, None, None)
+                        finally:
+                            await engine.dispose()
 
 
 app = FastAPI(

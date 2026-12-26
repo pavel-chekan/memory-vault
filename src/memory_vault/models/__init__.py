@@ -7,6 +7,7 @@ from memory_vault.models.knowledge_item import (
 )
 from memory_vault.models.outbox_event import OutboxEvent, OutboxEventStatus
 from memory_vault.models.saved_message import SavedMessage
+from memory_vault.models.source_file import SourceFile, SourceFileStatus
 from memory_vault.models.user import User
 
 __all__ = [
@@ -18,5 +19,7 @@ __all__ = [
     "OutboxEvent",
     "OutboxEventStatus",
     "SavedMessage",
+    "SourceFile",
+    "SourceFileStatus",
     "User",
 ]

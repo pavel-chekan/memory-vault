@@ -5,7 +5,7 @@ import pytest
 import pytest_asyncio
 from aiogram import Bot
 from aiogram.enums import ChatType
-from aiogram.types import Chat, Message, Update, User
+from aiogram.types import Chat, Document, Message, Update, User
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -15,11 +15,13 @@ from memory_vault.models.outbox_event import OutboxEvent
 from memory_vault.models.saved_message import SavedMessage
 from memory_vault.models.user import User as DbUser
 from memory_vault.schemas.messages import TelegramMessageCreate
+from memory_vault.schemas.source_files import TelegramDocumentCreate
 from memory_vault.services.saved_messages import (
     MESSAGE_RECEIVED_EVENT_TYPE,
     SAVED_MESSAGE_AGGREGATE_TYPE,
     SavedMessageService,
 )
+from memory_vault.services.source_files import SourceFileService
 
 SessionFactory = async_sessionmaker[AsyncSession]
 
@@ -181,6 +183,7 @@ async def test_dispatcher_routes_text_and_ignores_commands(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: list[TelegramMessageCreate] = []
+    documents: list[TelegramDocumentCreate] = []
 
     async def fake_save(
         self: SavedMessageService,
@@ -188,7 +191,14 @@ async def test_dispatcher_routes_text_and_ignores_commands(
     ) -> None:
         captured.append(data)
 
+    async def fake_document(
+        self: SourceFileService,
+        data: TelegramDocumentCreate,
+    ) -> None:
+        documents.append(data)
+
     monkeypatch.setattr(SavedMessageService, "save_incoming_message", fake_save)
+    monkeypatch.setattr(SourceFileService, "register_incoming_document", fake_document)
 
     dispatcher = create_dispatcher(session_factory)
     _, text_update = _message(
@@ -204,10 +214,29 @@ async def test_dispatcher_routes_text_and_ignores_commands(
         user_id=8731,
         text="/help",
     )
+    document_message = Message(
+        message_id=111,
+        date=MESSAGE_DATE,
+        chat=Chat(id=1741, type=ChatType.PRIVATE),
+        from_user=User(id=8741, is_bot=False, first_name="Alice"),
+        document=Document(
+            file_id="doc-file",
+            file_unique_id="doc-unique",
+            file_name="Report.pdf",
+            mime_type="application/pdf",
+            file_size=123,
+        ),
+    )
+    document_update = Update(update_id=991401, message=document_message)
 
     await dispatcher.feed_update(bot, text_update)
     await dispatcher.feed_update(bot, command_update)
+    await dispatcher.feed_update(bot, document_update)
 
     assert len(captured) == 1
     assert captured[0].telegram_update_id == 991201
     assert captured[0].telegram_chat_id == 1721
+    assert len(documents) == 1
+    assert documents[0].telegram_update_id == 991401
+    assert documents[0].telegram_chat_id == 1741
+    assert documents[0].file_id == "doc-file"

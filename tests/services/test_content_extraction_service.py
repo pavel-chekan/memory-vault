@@ -435,7 +435,6 @@ async def test_cancellation_persists_no_row(
 @pytest.mark.parametrize(
     "source_type",
     [
-        KnowledgeSourceType.PDF,
         KnowledgeSourceType.AUDIO,
     ],
 )

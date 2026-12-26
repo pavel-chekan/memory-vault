@@ -82,11 +82,17 @@ def test_web_package_import_loads_no_orm_or_services() -> None:
 
 def test_services_content_extraction_wires_web_extractor() -> None:
     from memory_vault.content.extraction import ExtractorType
+    from memory_vault.content.extraction.pdf import PdfExtractor
     from memory_vault.content.extraction.web import WebPageExtractor
     from memory_vault.models.knowledge_item import KnowledgeSourceType
     from memory_vault.services import content_extraction as services_module
 
     assert set(services_module._EXTRACTORS) == {
+        KnowledgeSourceType.TELEGRAM_MESSAGE,
+        KnowledgeSourceType.URL,
+        KnowledgeSourceType.PDF,
+    }
+    assert set(services_module._INPUT_BUILDERS) == {
         KnowledgeSourceType.TELEGRAM_MESSAGE,
         KnowledgeSourceType.URL,
     }
@@ -96,7 +102,13 @@ def test_services_content_extraction_wires_web_extractor() -> None:
     assert isinstance(web_extractor, WebPageExtractor)
     assert web_extractor.extractor_type is ExtractorType.WEB_PAGE
     assert web_extractor.version == 1
-    assert set(services_module._INPUT_BUILDERS) == set(services_module._EXTRACTORS)
+
+    pdf_extractor = services_module._EXTRACTORS[KnowledgeSourceType.PDF]
+
+    assert isinstance(pdf_extractor, PdfExtractor)
+    assert pdf_extractor.extractor_type is ExtractorType.PDF
+    assert pdf_extractor.version == 1
+    assert KnowledgeSourceType.PDF not in services_module._INPUT_BUILDERS
 
 
 def test_web_package_lazy_reexports_match_all() -> None:

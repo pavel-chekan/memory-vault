@@ -24,6 +24,8 @@ import pytest_asyncio
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from fakes.storage import FakeObjectStorage
+from fakes.telegram import FakeTelegramFileDownloader
 from memory_vault.content import normalize
 from memory_vault.content.extraction import (
     ExtractionStatus,
@@ -392,7 +394,12 @@ def _worker(
 ) -> OutboxWorker:
     return OutboxWorker(
         harness.session_factory,
-        handlers=create_outbox_handlers(harness.session_factory),
+        handlers=create_outbox_handlers(
+            harness.session_factory,
+            storage=FakeObjectStorage(),
+            telegram_downloader=FakeTelegramFileDownloader(),
+            max_object_bytes=20 * 1024 * 1024,
+        ),
         worker_id=worker_id,
         batch_size=batch_size,
         lease_duration_seconds=60,
@@ -641,9 +648,9 @@ async def test_extraction_is_additive_for_multiple_sources(
     integration: IntegrationHarness,
 ) -> None:
     pdf_item = await integration.create_item(
-        source_type=KnowledgeSourceType.PDF,
-        content="opaque pdf payload",
-        title="PDF item",
+        source_type=KnowledgeSourceType.AUDIO,
+        content="opaque audio payload",
+        title="Audio item",
     )
     url_item = await integration.create_item(
         source_type=KnowledgeSourceType.URL,

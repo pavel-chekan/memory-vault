@@ -23,6 +23,7 @@ with a machine-readable ``reason`` code instead of an empty result object.
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from pathlib import Path
 
 
 class ExtractorType(StrEnum):
@@ -82,8 +83,25 @@ class WebPageInput:
 
 @dataclass(frozen=True, slots=True)
 class PdfInput:
-    """Source input for PDF extraction."""
+    """Source input for PDF extraction from in-memory bytes."""
 
     data: bytes
+    mime_type: str | None = None
+    filename: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StoredPdfInput:
+    """Source input for PDF extraction from a verified local temp file.
+
+    ``sha256`` is informational: the caller (``ContentExtractionService``)
+    verifies object size and SHA-256 while spooling the object into ``path``
+    before calling ``PdfExtractor.extract``. ``PdfExtractor`` does not re-hash
+    the file; it only enforces the size limit and PDF signature.
+    """
+
+    path: Path
+    size_bytes: int
+    sha256: str | None = None
     mime_type: str | None = None
     filename: str | None = None

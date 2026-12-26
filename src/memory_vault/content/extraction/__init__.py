@@ -24,6 +24,7 @@ from memory_vault.content.extraction.types import (
     ExtractionStatus,
     ExtractorType,
     PdfInput,
+    StoredPdfInput,
     TextInput,
     WebPageInput,
 )
@@ -37,6 +38,7 @@ __all__ = [
     "ExtractorType",
     "PdfInput",
     "RetryableExtractionError",
+    "StoredPdfInput",
     "TerminalExtractionError",
     "TextExtractor",
     "TextInput",

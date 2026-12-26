@@ -17,6 +17,8 @@ dependencies = [
     "pypdf>=5.0,<7",
     "lxml>=6.2,<7",
     "httpcore>=1.0,<2",
+    "aiobotocore>=3.10,<4",
+    "aiohttp>=3.9,<4",
 ]
 
 [dependency-groups]
@@ -26,6 +28,7 @@ dev = [
     "pytest-cov>=6,<8",
     "ruff>=0.11,<1",
     "mypy>=1.15,<2",
+    "types-aiobotocore-lite[s3]>=3.10,<4",
 ]
 
 [build-system]
@@ -61,6 +64,9 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra --strict-markers"
 pythonpath = ["src"]
+markers = [
+    "silo: requires a running S3-compatible Silo/MinIO instance (set SILO_TEST_* env vars)",
+]
 
 [tool.mypy]
 python_version = "3.15"
