@@ -1,5 +1,91 @@
 # memory-vault
-Personal AI memory
+
+**A personal AI knowledge management system — capture everything, forget nothing, ask it anything.**
+
+> Status: 🚧 in active development. The ingestion pipeline is built and tested; the semantic-search / RAG layer is next.
+
+I save a lot of things — Telegram messages, PDFs, articles — and then can never find them again. memory-vault is my answer: a private "second brain" backend that captures content from the places I already use, extracts and normalises it into structured knowledge items, and will let me search and ask questions over everything I have saved, with sources.
+
+The design goal is not a demo. It is a small system built to production standards — idempotent processing, transactional outbox, bounded streaming, strict typing and a large test suite — because a personal memory you cannot trust is worse than none.
+
+## How it works
+
+```mermaid
+flowchart LR
+    TG[Telegram bot<br/>messages & PDFs] --> IN[Ingestion]
+    WEB[Web pages<br/>URLs in messages] --> IN
+    IN --> OUT[(Transactional outbox<br/>PostgreSQL)]
+    OUT --> W[Async workers]
+    W --> EX[Extraction & normalisation<br/>PDF text · web content · plain text]
+    EX --> KI[(Knowledge items<br/>PostgreSQL + pgvector)]
+    W --> S3[(Source files<br/>S3-compatible storage)]
+    KI -.-> AI[Embeddings · semantic search · RAG Q&A<br/><i>in development</i>]
+    API[FastAPI] --> KI
+```
+
+1. **Capture** — forward a message or PDF to the Telegram bot, or send it a link.
+2. **Store reliably** — the raw source is persisted first (PostgreSQL + S3-compatible object storage); nothing is processed inline in the request path.
+3. **Process asynchronously** — outbox workers extract text (PDF, web pages, plain text), normalise it and create structured knowledge items, with retries, leases and idempotency so replays are safe.
+4. **Retrieve** *(in development)* — embeddings in pgvector, semantic search and RAG-style question answering over your own saved content, with citations back to the source.
+
+## What's implemented
+
+- ✅ Telegram ingestion (aiogram): text messages, PDF documents, URLs
+- ✅ Content extraction: PDF text, web-page fetching/extraction with SSRF-aware transport, plain-text normalisation
+- ✅ Structured knowledge items in PostgreSQL (SQLAlchemy async + asyncpg, Alembic migrations), pgvector-ready database image
+- ✅ Transactional outbox with async workers: retries, leases/heartbeats, idempotent handlers, dead-letter states
+- ✅ Private source-file storage in an S3-compatible object store, with bounded streaming downloads, backpressure and orphan/stale-file reconciliation
+- ✅ FastAPI service layer
+- ✅ Engineering discipline: Python 3.15, strict mypy, ruff, 700+ pytest tests
+
+## Roadmap
+
+- 🔜 Chunking + embeddings pipeline (pgvector)
+- 🔜 Semantic search over saved knowledge
+- 🔜 RAG question answering with source citations (LLM API)
+- 🔜 Audio transcription as another capture source
+- 🔜 Web UI for browsing and asking
+
+## Tech stack
+
+| Area | Choices |
+| --- | --- |
+| Language | Python 3.15, fully async, strict typing |
+| API / bot | FastAPI, aiogram (Telegram) |
+| Data | PostgreSQL 17 + pgvector, SQLAlchemy 2 (async), asyncpg, Alembic |
+| Storage | S3-compatible object storage (Silo/MinIO locally) |
+| Processing | Transactional outbox + custom async workers |
+| Extraction | pypdf, lxml, httpx/aiohttp |
+| Tooling | uv, pytest, ruff, mypy (strict), Docker Compose |
+
+## Architecture highlights
+
+- **No work in the request path.** Capture only persists; all extraction and processing happens in outbox workers, so a slow PDF or a dead website never blocks the bot.
+- **Idempotent by design.** Unique constraints on `(user, source type, source id)`, replay-safe handlers and explicit `PENDING / PROCESSING / PROCESSED / FAILED` states everywhere.
+- **Bounded resources.** Streaming downloads with a bounded queue and per-write deadlines; hard limits on file size, presigned-URL lifetime and extraction time.
+- **Failure is a first-class state.** Retryable vs terminal error codes, reconciliation passes for orphaned files, and cleanup tooling with meaningful exit codes.
+
+## Getting started
+
+```bash
+# 1. Infrastructure: PostgreSQL (pgvector), Redis, S3-compatible storage
+docker compose up -d postgres minio
+
+# 2. Configure environment
+cp .env.example .env   # set TELEGRAM_BOT_TOKEN and storage credentials
+
+# 3. Install and migrate
+uv sync
+uv run alembic upgrade head
+
+# 4. Run
+uv run uvicorn memory_vault.main:app --reload
+
+# Tests (default suite needs only PostgreSQL)
+uv run pytest
+```
+
+## Implementation notes
 
 ## Source file storage
 
