@@ -254,6 +254,77 @@ async def _reflect_source_files(scratch_db: str) -> dict[str, Any]:
         await connection.close()
 
 
+async def _reflect_chunking_tables(scratch_db: str) -> dict[str, dict[str, Any]]:
+    app_settings = get_settings()
+    connection = await _connect_to(app_settings, database=scratch_db)
+    try:
+        result: dict[str, dict[str, Any]] = {}
+        for table in ("content_chunk_sets", "content_chunks"):
+            columns = await connection.fetch(
+                """
+                SELECT column_name, is_nullable, column_default
+                FROM information_schema.columns
+                WHERE table_name = $1
+                """,
+                table,
+            )
+            fks = await connection.fetch(
+                """
+                SELECT con.conname, rel.relname AS referred_table,
+                       pg_get_constraintdef(con.oid) AS definition,
+                       (SELECT string_agg(att.attname, ',')
+                        FROM unnest(con.conkey) AS k(attnum)
+                        JOIN pg_attribute att
+                        ON att.attrelid = con.conrelid
+                        AND att.attnum = k.attnum) AS constrained_cols
+                FROM pg_constraint con
+                JOIN pg_class rel ON rel.oid = con.confrelid
+                JOIN pg_class source ON source.oid = con.conrelid
+                WHERE source.relname = $1 AND con.contype = 'f'
+                """,
+                table,
+            )
+            checks = await connection.fetch(
+                """
+                SELECT con.conname, pg_get_constraintdef(con.oid) AS definition
+                FROM pg_constraint con
+                WHERE con.conrelid = $1::regclass AND con.contype = 'c'
+                """,
+                table,
+            )
+            uniques = await connection.fetch(
+                """
+                SELECT c.conname,
+                       (SELECT string_agg(att.attname, ',')
+                        FROM pg_attribute att
+                        WHERE att.attrelid = $1::regclass
+                          AND att.attnum = ANY(c.conkey)
+                          AND NOT att.attisdropped) AS columns
+                FROM pg_constraint c
+                WHERE c.conrelid = $1::regclass AND c.contype = 'u'
+                """,
+                table,
+            )
+            indexes = await connection.fetch(
+                """
+                SELECT indexname, indexdef
+                FROM pg_indexes
+                WHERE tablename = $1
+                """,
+                table,
+            )
+            result[table] = {
+                "columns": {row["column_name"]: row for row in columns},
+                "fks": {row["conname"]: row for row in fks},
+                "checks": {row["conname"]: row["definition"] for row in checks},
+                "uniques": {row["conname"]: row["columns"] for row in uniques},
+                "indexes": {row["indexname"]: row["indexdef"] for row in indexes},
+            }
+        return result
+    finally:
+        await connection.close()
+
+
 def _assert_patched(scratch_db: str, app_db: str) -> None:
     """Assert the patched settings point at the scratch DB, never at app/test DB."""
     settings = memory_vault_config_get_settings()
@@ -367,6 +438,7 @@ def test_migration_upgrade_downgrade_reupgrade_and_reflect() -> None:
         reflection = asyncio.run(_reflect_knowledge_items(scratch_db))
         extraction_reflection = asyncio.run(_reflect_content_extractions(scratch_db))
         source_file_reflection = asyncio.run(_reflect_source_files(scratch_db))
+        chunking_reflection = asyncio.run(_reflect_chunking_tables(scratch_db))
     finally:
         monkeypatch.undo()
         asyncio.run(_drop_scratch(scratch_db))
@@ -554,3 +626,108 @@ def test_migration_upgrade_downgrade_reupgrade_and_reflect() -> None:
     assert "WHERE" in pending_index.upper()
     assert "PENDING" in pending_index
     assert "UNIQUE INDEX" not in pending_index.upper()
+
+    chunk_sets = chunking_reflection["content_chunk_sets"]
+    chunk_set_columns = chunk_sets["columns"]
+
+    for column_name in (
+        "id",
+        "content_extraction_id",
+        "knowledge_item_id",
+        "strategy_name",
+        "strategy_version",
+        "tokenizer_name",
+        "tokenizer_version",
+        "target_tokens",
+        "max_tokens",
+        "overlap_tokens",
+        "config_hash",
+        "chunk_count",
+        "total_tokens",
+        "source_content_hash",
+        "source_metadata",
+        "created_at",
+        "updated_at",
+    ):
+        assert chunk_set_columns[column_name]["is_nullable"] == "NO", column_name
+    assert chunk_set_columns["source_title"]["is_nullable"] == "YES"
+    assert "{}" in str(chunk_set_columns["source_metadata"]["column_default"])
+
+    assert len(chunk_sets["fks"]) == 2, chunk_sets["fks"]
+    fks_by_column = {row["constrained_cols"]: row for row in chunk_sets["fks"].values()}
+    assert fks_by_column["content_extraction_id"]["referred_table"] == "content_extractions"
+    assert "ON DELETE CASCADE" in str(fks_by_column["content_extraction_id"]["definition"]).upper()
+    assert fks_by_column["knowledge_item_id"]["referred_table"] == "knowledge_items"
+    assert "ON DELETE CASCADE" in str(fks_by_column["knowledge_item_id"]["definition"]).upper()
+
+    assert set(chunk_sets["checks"]) == {
+        "ck_content_chunk_sets_strategy_version_positive",
+        "ck_content_chunk_sets_tokenizer_version_positive",
+        "ck_content_chunk_sets_target_tokens_positive",
+        "ck_content_chunk_sets_max_tokens_at_least_target",
+        "ck_content_chunk_sets_overlap_tokens_bounds",
+        "ck_content_chunk_sets_strategy_name_non_empty",
+        "ck_content_chunk_sets_tokenizer_name_non_empty",
+        "ck_content_chunk_sets_config_hash_valid",
+        "ck_content_chunk_sets_source_content_hash_valid",
+        "ck_content_chunk_sets_chunk_count_positive",
+        "ck_content_chunk_sets_total_tokens_non_negative",
+        "ck_content_chunk_sets_source_metadata_object",
+    }
+    assert set(chunk_sets["uniques"]) == {"uq_content_chunk_sets_extraction_config"}
+    assert set(chunk_sets["uniques"]["uq_content_chunk_sets_extraction_config"].split(",")) == {
+        "content_extraction_id",
+        "config_hash",
+    }
+    assert "ix_content_chunk_sets_knowledge_item_id" in chunk_sets["indexes"]
+    assert "knowledge_item_id" in chunk_sets["indexes"]["ix_content_chunk_sets_knowledge_item_id"]
+
+    chunks = chunking_reflection["content_chunks"]
+    chunk_columns = chunks["columns"]
+    assert "metadata" in chunk_columns
+    assert "chunk_metadata" not in chunk_columns
+    for column_name in (
+        "id",
+        "chunk_set_id",
+        "chunk_index",
+        "content",
+        "content_hash",
+        "token_count",
+        "start_char",
+        "end_char",
+        "heading_path",
+        "metadata",
+        "created_at",
+        "updated_at",
+    ):
+        assert chunk_columns[column_name]["is_nullable"] == "NO", column_name
+    assert chunk_columns["page_start"]["is_nullable"] == "YES"
+    assert chunk_columns["page_end"]["is_nullable"] == "YES"
+    assert "[]" in str(chunk_columns["heading_path"]["column_default"])
+    assert "{}" in str(chunk_columns["metadata"]["column_default"])
+
+    assert len(chunks["fks"]) == 1, chunks["fks"]
+    chunk_fk = next(iter(chunks["fks"].values()))
+    assert chunk_fk["referred_table"] == "content_chunk_sets"
+    assert chunk_fk["constrained_cols"] == "chunk_set_id"
+    assert "ON DELETE CASCADE" in str(chunk_fk["definition"]).upper()
+
+    assert set(chunks["checks"]) == {
+        "ck_content_chunks_chunk_index_non_negative",
+        "ck_content_chunks_content_non_empty",
+        "ck_content_chunks_content_length_matches_span",
+        "ck_content_chunks_start_char_non_negative",
+        "ck_content_chunks_end_char_positive_span",
+        "ck_content_chunks_token_count_non_negative",
+        "ck_content_chunks_content_hash_valid",
+        "ck_content_chunks_page_pair_consistency",
+        "ck_content_chunks_page_start_positive",
+        "ck_content_chunks_page_end_ordering",
+        "ck_content_chunks_heading_path_array",
+        "ck_content_chunks_metadata_object",
+    }
+    assert set(chunks["uniques"]) == {"uq_content_chunks_set_index"}
+    assert set(chunks["uniques"]["uq_content_chunks_set_index"].split(",")) == {
+        "chunk_set_id",
+        "chunk_index",
+    }

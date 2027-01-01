@@ -2,11 +2,19 @@ from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from memory_vault.services.content_chunking import (
+    CHUNKING_REQUESTED_EVENT_TYPE,
+    CONTENT_CHUNKED_EVENT_TYPE,
+)
 from memory_vault.services.content_extraction import EXTRACTION_REQUESTED_EVENT_TYPE
 from memory_vault.services.saved_messages import MESSAGE_RECEIVED_EVENT_TYPE
 from memory_vault.services.source_files import SOURCE_FILE_RECEIVED_EVENT_TYPE
 from memory_vault.services.telegram_download import TelegramFileDownloader
 from memory_vault.storage.protocol import ObjectStorage
+from memory_vault.workers.chunking_requested import (
+    create_chunking_requested_handler,
+)
+from memory_vault.workers.content_chunked import create_content_chunked_handler
 from memory_vault.workers.extraction_requested import (
     create_extraction_requested_handler,
 )
@@ -45,4 +53,6 @@ def create_outbox_handlers(
             storage=storage,
             temp_dir=temp_dir,
         ),
+        CHUNKING_REQUESTED_EVENT_TYPE: create_chunking_requested_handler(session_factory),
+        CONTENT_CHUNKED_EVENT_TYPE: create_content_chunked_handler(),
     }

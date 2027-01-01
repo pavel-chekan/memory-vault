@@ -16,6 +16,15 @@ class ContentExtractionRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
+    async def get_by_id(self, extraction_id: uuid.UUID) -> ContentExtraction | None:
+        return await self.session.get(ContentExtraction, extraction_id)
+
+    async def get_for_update(self, extraction_id: uuid.UUID) -> ContentExtraction | None:
+        stmt = (
+            select(ContentExtraction).where(ContentExtraction.id == extraction_id).with_for_update()
+        )
+        return await self.session.scalar(stmt)
+
     async def get_terminal(
         self,
         *,

@@ -43,6 +43,7 @@ from memory_vault.content.extraction.web.errors import (
     WEB_USERINFO_NOT_ALLOWED,
 )
 from memory_vault.content.urls import url_source_id
+from memory_vault.models.content_chunk_set import ContentChunkSet
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import (
     KnowledgeItem,
@@ -56,6 +57,10 @@ from memory_vault.repositories.content_extractions import ContentExtractionRepos
 from memory_vault.schemas.messages import TelegramMessageCreate
 from memory_vault.schemas.users import TelegramUserCreate
 from memory_vault.services import content_extraction as content_extraction_module
+from memory_vault.services.content_chunking import (
+    CHUNKING_REQUESTED_EVENT_TYPE,
+    CONTENT_EXTRACTION_AGGREGATE_TYPE,
+)
 from memory_vault.services.content_extraction import (
     EXTRACTION_REQUESTED_EVENT_TYPE,
     KNOWLEDGE_ITEM_AGGREGATE_TYPE,
@@ -346,13 +351,32 @@ class IntegrationHarness:
                 item_ids.update(user_item_ids)
 
             if item_ids:
+                extraction_ids = list(
+                    (
+                        await session.scalars(
+                            select(ContentExtraction.id).where(
+                                ContentExtraction.knowledge_item_id.in_(item_ids)
+                            )
+                        )
+                    ).all()
+                )
+                chunk_set_ids = list(
+                    (
+                        await session.scalars(
+                            select(ContentChunkSet.id).where(
+                                ContentChunkSet.knowledge_item_id.in_(item_ids)
+                            )
+                        )
+                    ).all()
+                )
+                aggregate_ids = [*item_ids, *extraction_ids, *chunk_set_ids]
+                await session.execute(
+                    delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(aggregate_ids))
+                )
                 await session.execute(
                     delete(ContentExtraction).where(
                         ContentExtraction.knowledge_item_id.in_(item_ids)
                     )
-                )
-                await session.execute(
-                    delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(item_ids))
                 )
                 await session.execute(delete(KnowledgeItem).where(KnowledgeItem.id.in_(item_ids)))
 
@@ -513,8 +537,19 @@ async def test_full_telegram_message_to_content_extraction_path(
     assert item_after.content_hash == item_hash_before
     assert item_after.status == item_status_before == KnowledgeItemStatus.PENDING
 
-    # Extraction must not enqueue downstream work (decision 3A).
+    # Extraction emits only the chunking trigger for new SUCCESS rows.
     assert await integration.count_events_for(item.id, CONTENT_EXTRACTED_EVENT_TYPE) == 0
+    async with integration.session_factory() as session:
+        trigger = await session.scalar(
+            select(OutboxEvent).where(
+                OutboxEvent.event_type == CHUNKING_REQUESTED_EVENT_TYPE,
+                OutboxEvent.aggregate_id == row.id,
+            )
+        )
+    assert trigger is not None
+    assert trigger.aggregate_type == CONTENT_EXTRACTION_AGGREGATE_TYPE
+    assert trigger.payload["content_extraction_id"] == str(row.id)
+    assert trigger.payload["knowledge_item_id"] == str(item.id)
 
 
 async def test_duplicate_extraction_event_is_idempotent_end_to_end(

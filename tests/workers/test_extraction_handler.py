@@ -19,6 +19,7 @@ from memory_vault.content.extraction import (
     TerminalExtractionError,
     TextExtractor,
 )
+from memory_vault.models.content_chunk_set import ContentChunkSet
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import (
     KnowledgeItem,
@@ -178,6 +179,28 @@ class ExtractionHarness:
                 await session.execute(delete(OutboxEvent).where(OutboxEvent.id.in_(self.event_ids)))
 
             if self.item_ids:
+                extraction_ids = list(
+                    (
+                        await session.scalars(
+                            select(ContentExtraction.id).where(
+                                ContentExtraction.knowledge_item_id.in_(self.item_ids)
+                            )
+                        )
+                    ).all()
+                )
+                chunk_set_ids = list(
+                    (
+                        await session.scalars(
+                            select(ContentChunkSet.id).where(
+                                ContentChunkSet.knowledge_item_id.in_(self.item_ids)
+                            )
+                        )
+                    ).all()
+                )
+                aggregate_ids = [*self.item_ids, *extraction_ids, *chunk_set_ids]
+                await session.execute(
+                    delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(aggregate_ids))
+                )
                 await session.execute(
                     delete(ContentExtraction).where(
                         ContentExtraction.knowledge_item_id.in_(self.item_ids)

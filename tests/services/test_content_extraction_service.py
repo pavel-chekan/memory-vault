@@ -21,15 +21,18 @@ from memory_vault.content.extraction import (
     WebPageInput,
 )
 from memory_vault.content.extraction.web.errors import WEB_HOST_BLOCKED
+from memory_vault.models.content_chunk_set import ContentChunkSet
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import (
     KnowledgeItem,
     KnowledgeItemStatus,
     KnowledgeSourceType,
 )
+from memory_vault.models.outbox_event import OutboxEvent
 from memory_vault.models.user import User
 from memory_vault.repositories.content_extractions import ContentExtractionRepository
 from memory_vault.services import content_extraction as content_extraction_module
+from memory_vault.services.content_chunking import CHUNKING_REQUESTED_EVENT_TYPE
 from memory_vault.services.content_extraction import (
     ContentExtractionOutcome,
     ContentExtractionResult,
@@ -85,6 +88,39 @@ async def _create_item(
 
 async def _cleanup(session_factory: SessionFactory, *, user_id: uuid.UUID) -> None:
     async with session_factory() as session:
+        item_ids = list(
+            (
+                await session.scalars(
+                    select(KnowledgeItem.id).where(KnowledgeItem.user_id == user_id)
+                )
+            ).all()
+        )
+        aggregate_ids = list(item_ids)
+        if item_ids:
+            extraction_ids = list(
+                (
+                    await session.scalars(
+                        select(ContentExtraction.id).where(
+                            ContentExtraction.knowledge_item_id.in_(item_ids)
+                        )
+                    )
+                ).all()
+            )
+            chunk_set_ids = list(
+                (
+                    await session.scalars(
+                        select(ContentChunkSet.id).where(
+                            ContentChunkSet.knowledge_item_id.in_(item_ids)
+                        )
+                    )
+                ).all()
+            )
+            aggregate_ids.extend(extraction_ids)
+            aggregate_ids.extend(chunk_set_ids)
+        if aggregate_ids:
+            await session.execute(
+                delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(aggregate_ids))
+            )
         await session.execute(delete(User).where(User.id == user_id))
         await session.commit()
 
@@ -785,6 +821,22 @@ async def test_concurrent_duplicate_extraction_creates_one_row(
         assert first.status is ExtractionStatus.SUCCESS
         assert second.status is ExtractionStatus.SUCCESS
         assert await _count_extractions(session_factory, item_id=item.id) == 1
+        async with session_factory() as session:
+            extraction = await session.scalar(
+                select(ContentExtraction).where(ContentExtraction.knowledge_item_id == item.id)
+            )
+            chunking_events = list(
+                (
+                    await session.scalars(
+                        select(OutboxEvent).where(
+                            OutboxEvent.event_type == CHUNKING_REQUESTED_EVENT_TYPE
+                        )
+                    )
+                ).all()
+            )
+        assert extraction is not None
+        assert len(chunking_events) == 1
+        assert chunking_events[0].aggregate_id == extraction.id
     finally:
         await _cleanup(session_factory, user_id=item.user_id)
 

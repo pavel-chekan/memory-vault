@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from fakes.storage import FakeObjectStorage
 from fakes.telegram import FakeTelegramFileDownloader
 from memory_vault.content import normalize
+from memory_vault.models.content_chunk_set import ContentChunkSet
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import KnowledgeItem
 from memory_vault.models.outbox_event import OutboxEvent, OutboxEventStatus
@@ -22,6 +23,10 @@ from memory_vault.repositories.knowledge_items import KnowledgeItemRepository
 from memory_vault.repositories.saved_messages import SavedMessageRepository
 from memory_vault.schemas.messages import TelegramMessageCreate
 from memory_vault.schemas.users import TelegramUserCreate
+from memory_vault.services.content_chunking import (
+    CHUNKING_REQUESTED_EVENT_TYPE,
+    CONTENT_CHUNKED_EVENT_TYPE,
+)
 from memory_vault.services.content_extraction import (
     EXTRACTION_REQUESTED_EVENT_TYPE,
     KNOWLEDGE_ITEM_AGGREGATE_TYPE,
@@ -190,9 +195,8 @@ class HandlerHarness:
                 await session.execute(delete(OutboxEvent).where(OutboxEvent.id.in_(self.event_ids)))
 
             if self.message_ids:
-                # Resolve the derived knowledge-item ids first so extraction
-                # rows and extraction outbox events (added in a later slice) do
-                # not leak when the items are deleted.
+                # Resolve derived knowledge-item ids and their extraction/chunk
+                # set ids so all outbox events are removed before cascade delete.
                 item_ids = list(
                     (
                         await session.scalars(
@@ -202,17 +206,38 @@ class HandlerHarness:
                         )
                     ).all()
                 )
-
+                extraction_ids: list[uuid.UUID] = []
+                chunk_set_ids: list[uuid.UUID] = []
+                if item_ids:
+                    extraction_ids = list(
+                        (
+                            await session.scalars(
+                                select(ContentExtraction.id).where(
+                                    ContentExtraction.knowledge_item_id.in_(item_ids)
+                                )
+                            )
+                        ).all()
+                    )
+                    chunk_set_ids = list(
+                        (
+                            await session.scalars(
+                                select(ContentChunkSet.id).where(
+                                    ContentChunkSet.knowledge_item_id.in_(item_ids)
+                                )
+                            )
+                        ).all()
+                    )
+                aggregate_ids = [*item_ids, *extraction_ids, *chunk_set_ids]
+                if aggregate_ids:
+                    await session.execute(
+                        delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(aggregate_ids))
+                    )
                 if item_ids:
                     await session.execute(
                         delete(ContentExtraction).where(
                             ContentExtraction.knowledge_item_id.in_(item_ids)
                         )
                     )
-                    await session.execute(
-                        delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(item_ids))
-                    )
-
                 await session.execute(
                     delete(KnowledgeItem).where(KnowledgeItem.source_id.in_(self.message_ids))
                 )
@@ -271,9 +296,13 @@ async def test_registry_registers_all_handlers(
         MESSAGE_RECEIVED_EVENT_TYPE,
         SOURCE_FILE_RECEIVED_EVENT_TYPE,
         EXTRACTION_REQUESTED_EVENT_TYPE,
+        CHUNKING_REQUESTED_EVENT_TYPE,
+        CONTENT_CHUNKED_EVENT_TYPE,
     }
     assert callable(registry[MESSAGE_RECEIVED_EVENT_TYPE])
     assert callable(registry[EXTRACTION_REQUESTED_EVENT_TYPE])
+    assert callable(registry[CHUNKING_REQUESTED_EVENT_TYPE])
+    assert callable(registry[CONTENT_CHUNKED_EVENT_TYPE])
 
 
 async def test_worker_processes_saved_message_and_creates_item(

@@ -35,12 +35,13 @@ flowchart LR
 - ✅ Structured knowledge items in PostgreSQL (SQLAlchemy async + asyncpg, Alembic migrations), pgvector-ready database image
 - ✅ Transactional outbox with async workers: retries, leases/heartbeats, idempotent handlers, dead-letter states
 - ✅ Private source-file storage in an S3-compatible object store, with bounded streaming downloads, backpressure and orphan/stale-file reconciliation
+- ✅ Content chunking pipeline: recursive boundary-preserving chunks, versioned specs, PDF page ranges and rebuild-safe atomic persistence
 - ✅ FastAPI service layer
-- ✅ Engineering discipline: Python 3.15, strict mypy, ruff, 700+ pytest tests
+- ✅ Engineering discipline: Python 3.15, strict mypy, ruff, 1,300+ pytest tests
 
 ## Roadmap
 
-- 🔜 Chunking + embeddings pipeline (pgvector)
+- 🔜 Embeddings pipeline (pgvector)
 - 🔜 Semantic search over saved knowledge
 - 🔜 RAG question answering with source citations (LLM API)
 - 🔜 Audio transcription as another capture source
@@ -86,6 +87,52 @@ uv run pytest
 ```
 
 ## Implementation notes
+
+## Content chunking
+
+Chunking is an additive pipeline over `SUCCESS` `content_extractions`; it never
+mutates `KnowledgeItem` (`content`/`content_hash`/`status`) or
+`content_extractions` rows. Tables:
+
+- `content_chunk_sets`: one row per `(content_extraction_id, config_hash)` with
+  strategy/tokenizer identity, chunk/token totals, source content hash, source
+  title/metadata snapshot and timestamps.
+- `content_chunks`: ordered chunks with exact 0-based half-open `[start_char,
+  end_char)` offsets into the stored extraction content, content hash, token
+  count, page range, heading path JSON and per-chunk metadata (PDF
+  `page_numbers`).
+
+Defaults: strategy `recursive` version `1`, tokenizer `whitespace` version `1`,
+`target_tokens=400`, `max_tokens=600`, `overlap_tokens=50`. Headings are ATX
+lines (`#`..`######`) at column 0 and are preserved at chunk boundaries;
+paragraph and line boundaries are preserved recursively; page spans come from
+PDF extraction metadata (`metadata["pages"]`). Configuration identity is
+SHA-256 over the canonical JSON of all seven strategy/tokenizer/config fields.
+
+Events:
+
+- `chunking.requested` (aggregate `content_extraction`, emitted atomically with
+  a new `SUCCESS` extraction; also enqueued by the rebuild CLI).
+- `content.chunked` (aggregate `content_chunk_set`, emitted atomically with the
+  chunk set and chunks); an ack handler processes it without DB access.
+- The active chunk set for an extraction is ordered by `strategy_version DESC,
+  created_at DESC, id DESC`; rebuilding with a new config/version writes a new
+  set without exposing partially generated sets.
+
+Rebuild/backfill missing chunk sets without object storage or extra env vars:
+
+```bash
+uv run python -m memory_vault.services.chunking_rebuild \
+  [--strategy-name recursive] [--strategy-version 1] [--batch-size 100]
+```
+
+Exit codes: `0` success, `1` database/enqueue failure, `2` unknown
+strategy/config. `scanned` counts candidates returned by discovery after
+filtering out `EMPTY`/`FAILED`/already-built extractions (and includes
+per-candidate rechecks such as a concurrently-created set or pending
+`chunking.requested` event). Released specs and tokenizers must never be
+removed: they stay registered forever so in-flight events referencing them
+remain processable. No new environment variables are required for chunking.
 
 ## Source file storage
 

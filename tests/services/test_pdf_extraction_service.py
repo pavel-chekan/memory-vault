@@ -22,12 +22,14 @@ from memory_vault.content.extraction import (
     RetryableExtractionError,
 )
 from memory_vault.content.extraction import pdf as pdf_module
+from memory_vault.models.content_chunk_set import ContentChunkSet
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import (
     KnowledgeItem,
     KnowledgeItemStatus,
     KnowledgeSourceType,
 )
+from memory_vault.models.outbox_event import OutboxEvent
 from memory_vault.models.source_file import SourceFile, SourceFileStatus
 from memory_vault.models.user import User
 from memory_vault.repositories.content_extractions import ContentExtractionRepository
@@ -66,6 +68,39 @@ class _PdfCase:
 
 async def _cleanup(session_factory: SessionFactory, *, user_id: uuid.UUID) -> None:
     async with session_factory() as session:
+        item_ids = list(
+            (
+                await session.scalars(
+                    select(KnowledgeItem.id).where(KnowledgeItem.user_id == user_id)
+                )
+            ).all()
+        )
+        aggregate_ids = list(item_ids)
+        if item_ids:
+            extraction_ids = list(
+                (
+                    await session.scalars(
+                        select(ContentExtraction.id).where(
+                            ContentExtraction.knowledge_item_id.in_(item_ids)
+                        )
+                    )
+                ).all()
+            )
+            chunk_set_ids = list(
+                (
+                    await session.scalars(
+                        select(ContentChunkSet.id).where(
+                            ContentChunkSet.knowledge_item_id.in_(item_ids)
+                        )
+                    )
+                ).all()
+            )
+            aggregate_ids.extend(extraction_ids)
+            aggregate_ids.extend(chunk_set_ids)
+        if aggregate_ids:
+            await session.execute(
+                delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(aggregate_ids))
+            )
         await session.execute(delete(User).where(User.id == user_id))
         await session.commit()
 

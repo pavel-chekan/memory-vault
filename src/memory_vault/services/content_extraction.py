@@ -32,7 +32,13 @@ from memory_vault.models.knowledge_item import KnowledgeSourceType
 from memory_vault.models.source_file import SourceFileStatus
 from memory_vault.repositories.content_extractions import ContentExtractionRepository
 from memory_vault.repositories.knowledge_items import KnowledgeItemRepository
+from memory_vault.repositories.outbox import OutboxRepository
 from memory_vault.repositories.source_files import SourceFileRepository
+from memory_vault.services.content_chunking import (
+    CHUNKING_REQUESTED_EVENT_TYPE,
+    CONTENT_EXTRACTION_AGGREGATE_TYPE,
+    build_chunking_requested_payload,
+)
 from memory_vault.services.outbox import PermanentOutboxError
 from memory_vault.storage.errors import (
     StorageConfigurationError,
@@ -177,6 +183,7 @@ class ContentExtractionService:
         self.knowledge_items = KnowledgeItemRepository(session)
         self.extractions = ContentExtractionRepository(session)
         self.source_files = SourceFileRepository(session)
+        self.outbox = OutboxRepository(session)
 
     async def extract_for_item(self, knowledge_item_id: uuid.UUID) -> ContentExtractionResult:
         """Extract and persist content for a knowledge item.
@@ -284,6 +291,16 @@ class ContentExtractionService:
                 )
 
             if row is not None:
+                if row.status is ExtractionStatus.SUCCESS and extractor is not None:
+                    await self.outbox.create(
+                        event_type=CHUNKING_REQUESTED_EVENT_TYPE,
+                        aggregate_type=CONTENT_EXTRACTION_AGGREGATE_TYPE,
+                        aggregate_id=row.id,
+                        payload=build_chunking_requested_payload(
+                            content_extraction_id=row.id,
+                            knowledge_item_id=source.knowledge_item_id,
+                        ),
+                    )
                 return ContentExtractionResult(
                     ContentExtractionOutcome.PERSISTED,
                     row.status,
