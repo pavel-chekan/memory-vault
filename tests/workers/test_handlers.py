@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from fakes.storage import FakeObjectStorage
 from fakes.telegram import FakeTelegramFileDownloader
 from memory_vault.content import normalize
+from memory_vault.models.chunk_embedding_set import ChunkEmbeddingSet
 from memory_vault.models.content_chunk_set import ContentChunkSet
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import KnowledgeItem
@@ -26,6 +27,10 @@ from memory_vault.schemas.users import TelegramUserCreate
 from memory_vault.services.content_chunking import (
     CHUNKING_REQUESTED_EVENT_TYPE,
     CONTENT_CHUNKED_EVENT_TYPE,
+)
+from memory_vault.services.content_embedding import (
+    EMBEDDING_REQUESTED_EVENT_TYPE,
+    EMBEDDINGS_COMPLETED_EVENT_TYPE,
 )
 from memory_vault.services.content_extraction import (
     EXTRACTION_REQUESTED_EVENT_TYPE,
@@ -227,7 +232,18 @@ class HandlerHarness:
                             )
                         ).all()
                     )
-                aggregate_ids = [*item_ids, *extraction_ids, *chunk_set_ids]
+                embedding_set_ids: list[uuid.UUID] = []
+                if chunk_set_ids:
+                    embedding_set_ids = list(
+                        (
+                            await session.scalars(
+                                select(ChunkEmbeddingSet.id).where(
+                                    ChunkEmbeddingSet.chunk_set_id.in_(chunk_set_ids)
+                                )
+                            )
+                        ).all()
+                    )
+                aggregate_ids = [*item_ids, *extraction_ids, *chunk_set_ids, *embedding_set_ids]
                 if aggregate_ids:
                     await session.execute(
                         delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(aggregate_ids))
@@ -298,11 +314,15 @@ async def test_registry_registers_all_handlers(
         EXTRACTION_REQUESTED_EVENT_TYPE,
         CHUNKING_REQUESTED_EVENT_TYPE,
         CONTENT_CHUNKED_EVENT_TYPE,
+        EMBEDDING_REQUESTED_EVENT_TYPE,
+        EMBEDDINGS_COMPLETED_EVENT_TYPE,
     }
     assert callable(registry[MESSAGE_RECEIVED_EVENT_TYPE])
     assert callable(registry[EXTRACTION_REQUESTED_EVENT_TYPE])
     assert callable(registry[CHUNKING_REQUESTED_EVENT_TYPE])
     assert callable(registry[CONTENT_CHUNKED_EVENT_TYPE])
+    assert callable(registry[EMBEDDING_REQUESTED_EVENT_TYPE])
+    assert callable(registry[EMBEDDINGS_COMPLETED_EVENT_TYPE])
 
 
 async def test_worker_processes_saved_message_and_creates_item(

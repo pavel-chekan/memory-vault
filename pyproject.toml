@@ -19,6 +19,7 @@ dependencies = [
     "httpcore>=1.0,<2",
     "aiobotocore>=3.10,<4",
     "aiohttp>=3.9,<4",
+    "pgvector>=0.5,<0.6",
 ]
 
 [dependency-groups]
@@ -66,6 +67,7 @@ addopts = "-ra --strict-markers"
 pythonpath = ["src"]
 markers = [
     "silo: requires a running S3-compatible Silo/MinIO instance (set SILO_TEST_* env vars)",
+    "local_embedding: requires a locally served OpenAI-compatible embedding endpoint (set LOCAL_EMBEDDING_BASE_URL)",
 ]
 
 [tool.mypy]

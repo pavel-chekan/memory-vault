@@ -325,6 +325,96 @@ async def _reflect_chunking_tables(scratch_db: str) -> dict[str, dict[str, Any]]
         await connection.close()
 
 
+async def _reflect_embedding_tables(scratch_db: str) -> dict[str, dict[str, Any]]:
+    app_settings = get_settings()
+    connection = await _connect_to(app_settings, database=scratch_db)
+    try:
+        result: dict[str, dict[str, Any]] = {}
+        for table in ("chunk_embedding_sets", "chunk_embeddings"):
+            columns = await connection.fetch(
+                """
+                SELECT column_name, is_nullable, column_default, data_type,
+                       udt_name, character_maximum_length
+                FROM information_schema.columns
+                WHERE table_name = $1
+                """,
+                table,
+            )
+            fks = await connection.fetch(
+                """
+                SELECT con.conname, rel.relname AS referred_table,
+                       pg_get_constraintdef(con.oid) AS definition,
+                       (SELECT string_agg(att.attname, ',')
+                        FROM unnest(con.conkey) AS k(attnum)
+                        JOIN pg_attribute att
+                        ON att.attrelid = con.conrelid
+                        AND att.attnum = k.attnum) AS constrained_cols
+                FROM pg_constraint con
+                JOIN pg_class rel ON rel.oid = con.confrelid
+                JOIN pg_class source ON source.oid = con.conrelid
+                WHERE source.relname = $1 AND con.contype = 'f'
+                """,
+                table,
+            )
+            checks = await connection.fetch(
+                """
+                SELECT con.conname, pg_get_constraintdef(con.oid) AS definition
+                FROM pg_constraint con
+                WHERE con.conrelid = $1::regclass AND con.contype = 'c'
+                """,
+                table,
+            )
+            uniques = await connection.fetch(
+                """
+                SELECT c.conname,
+                       (SELECT string_agg(att.attname, ',')
+                        FROM pg_attribute att
+                        WHERE att.attrelid = $1::regclass
+                          AND att.attnum = ANY(c.conkey)
+                          AND NOT att.attisdropped) AS columns
+                FROM pg_constraint c
+                WHERE c.conrelid = $1::regclass AND c.contype = 'u'
+                """,
+                table,
+            )
+            indexes = await connection.fetch(
+                """
+                SELECT indexname, indexdef
+                FROM pg_indexes
+                WHERE tablename = $1
+                """,
+                table,
+            )
+            result[table] = {
+                "columns": {row["column_name"]: row for row in columns},
+                "fks": {row["conname"]: row for row in fks},
+                "checks": {row["conname"]: row["definition"] for row in checks},
+                "uniques": {row["conname"]: row["columns"] for row in uniques},
+                "indexes": {row["indexname"]: row["indexdef"] for row in indexes},
+            }
+        return result
+    finally:
+        await connection.close()
+
+
+async def _schema_state(scratch_db: str) -> dict[str, Any]:
+    app_settings = get_settings()
+    connection = await _connect_to(app_settings, database=scratch_db)
+    try:
+        tables = await connection.fetch(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+        )
+        vector_extension = await connection.fetchval(
+            "SELECT count(*) FROM pg_extension WHERE extname = 'vector'"
+        )
+        return {
+            "tables": {row["tablename"] for row in tables},
+            "vector_extension": int(vector_extension or 0),
+        }
+    finally:
+        await connection.close()
+
+
 def _assert_patched(scratch_db: str, app_db: str) -> None:
     """Assert the patched settings point at the scratch DB, never at app/test DB."""
     settings = memory_vault_config_get_settings()
@@ -401,6 +491,11 @@ def test_migration_upgrade_downgrade_reupgrade_and_reflect() -> None:
             _assert_patched(scratch_db, app_db)
             _asyncpg_guard(memory_vault_config_get_settings(), scratch_db)
             command.downgrade(config, "-1")
+            downgraded = asyncio.run(_schema_state(scratch_db))
+            assert "chunk_embeddings" not in downgraded["tables"]
+            assert "chunk_embedding_sets" not in downgraded["tables"]
+            assert "content_chunks" in downgraded["tables"]
+            assert downgraded["vector_extension"] == 1
 
             _assert_patched(scratch_db, app_db)
             command.upgrade(config, "head")
@@ -439,6 +534,8 @@ def test_migration_upgrade_downgrade_reupgrade_and_reflect() -> None:
         extraction_reflection = asyncio.run(_reflect_content_extractions(scratch_db))
         source_file_reflection = asyncio.run(_reflect_source_files(scratch_db))
         chunking_reflection = asyncio.run(_reflect_chunking_tables(scratch_db))
+        embedding_reflection = asyncio.run(_reflect_embedding_tables(scratch_db))
+        schema_state = asyncio.run(_schema_state(scratch_db))
     finally:
         monkeypatch.undo()
         asyncio.run(_drop_scratch(scratch_db))
@@ -731,3 +828,100 @@ def test_migration_upgrade_downgrade_reupgrade_and_reflect() -> None:
         "chunk_set_id",
         "chunk_index",
     }
+
+    assert schema_state["vector_extension"] == 1
+    assert "chunk_embeddings" in schema_state["tables"]
+    assert "chunk_embedding_sets" in schema_state["tables"]
+
+    embedding_sets = embedding_reflection["chunk_embedding_sets"]
+    embedding_set_columns = embedding_sets["columns"]
+    for column_name in (
+        "id",
+        "chunk_set_id",
+        "provider",
+        "model",
+        "dimensions",
+        "spec_hash",
+        "created_at",
+        "updated_at",
+    ):
+        assert embedding_set_columns[column_name]["is_nullable"] == "NO", column_name
+    assert embedding_set_columns["completed_at"]["is_nullable"] == "YES"
+    assert embedding_set_columns["provider"]["character_maximum_length"] == 64
+    assert embedding_set_columns["model"]["character_maximum_length"] == 128
+    assert embedding_set_columns["spec_hash"]["character_maximum_length"] == 64
+    assert embedding_set_columns["dimensions"]["data_type"] == "integer"
+    assert "now()" in str(embedding_set_columns["created_at"]["column_default"])
+    assert "now()" in str(embedding_set_columns["updated_at"]["column_default"])
+
+    assert len(embedding_sets["fks"]) == 1, embedding_sets["fks"]
+    embedding_set_fk = next(iter(embedding_sets["fks"].values()))
+    assert embedding_set_fk["referred_table"] == "content_chunk_sets"
+    assert embedding_set_fk["constrained_cols"] == "chunk_set_id"
+    assert "ON DELETE CASCADE" in str(embedding_set_fk["definition"]).upper()
+
+    assert set(embedding_sets["checks"]) == {
+        "ck_chunk_embedding_sets_provider_non_empty",
+        "ck_chunk_embedding_sets_model_non_empty",
+        "ck_chunk_embedding_sets_dimensions_positive",
+        "ck_chunk_embedding_sets_spec_hash_valid",
+    }
+    assert set(embedding_sets["uniques"]) == {"uq_chunk_embedding_sets_chunk_set_spec"}
+    assert set(embedding_sets["uniques"]["uq_chunk_embedding_sets_chunk_set_spec"].split(",")) == {
+        "chunk_set_id",
+        "spec_hash",
+    }
+    assert "ix_chunk_embedding_sets_spec_completed" in embedding_sets["indexes"]
+    partial_index = embedding_sets["indexes"]["ix_chunk_embedding_sets_spec_completed"]
+    assert "spec_hash" in partial_index
+    assert "WHERE" in partial_index.upper()
+    assert "completed_at IS NOT NULL" in partial_index
+    assert "UNIQUE INDEX" not in partial_index.upper()
+    assert "hnsw" not in partial_index.lower()
+    assert "ivfflat" not in partial_index.lower()
+
+    embeddings = embedding_reflection["chunk_embeddings"]
+    embedding_columns = embeddings["columns"]
+    for column_name in (
+        "id",
+        "embedding_set_id",
+        "chunk_id",
+        "dimensions",
+        "embedding",
+        "chunk_content_hash",
+        "created_at",
+        "updated_at",
+    ):
+        assert embedding_columns[column_name]["is_nullable"] == "NO", column_name
+    assert embedding_columns["embedding"]["data_type"] == "USER-DEFINED"
+    assert embedding_columns["embedding"]["udt_name"] == "vector"
+    assert embedding_columns["chunk_content_hash"]["character_maximum_length"] == 64
+    assert embedding_columns["dimensions"]["data_type"] == "integer"
+
+    assert len(embeddings["fks"]) == 2, embeddings["fks"]
+    embedding_fks = {row["constrained_cols"]: row for row in embeddings["fks"].values()}
+    assert embedding_fks["embedding_set_id"]["referred_table"] == "chunk_embedding_sets"
+    assert "ON DELETE CASCADE" in str(embedding_fks["embedding_set_id"]["definition"]).upper()
+    assert embedding_fks["chunk_id"]["referred_table"] == "content_chunks"
+    assert "ON DELETE CASCADE" in str(embedding_fks["chunk_id"]["definition"]).upper()
+
+    assert set(embeddings["checks"]) == {
+        "ck_chunk_embeddings_dimensions_positive",
+        "ck_chunk_embeddings_embedding_dimensions_match",
+        "ck_chunk_embeddings_chunk_content_hash_valid",
+    }
+    dimensions_match = embeddings["checks"]["ck_chunk_embeddings_embedding_dimensions_match"]
+    assert "vector_dims(embedding)" in dimensions_match
+    assert "dimensions" in dimensions_match
+    assert set(embeddings["uniques"]) == {"uq_chunk_embeddings_set_chunk"}
+    assert set(embeddings["uniques"]["uq_chunk_embeddings_set_chunk"].split(",")) == {
+        "embedding_set_id",
+        "chunk_id",
+    }
+    assert "ix_chunk_embeddings_chunk_id" in embeddings["indexes"]
+    chunk_index = embeddings["indexes"]["ix_chunk_embeddings_chunk_id"]
+    assert "chunk_id" in chunk_index
+    assert "UNIQUE INDEX" not in chunk_index.upper()
+    for index_name, indexdef in embeddings["indexes"].items():
+        assert "hnsw" not in indexdef.lower(), index_name
+        assert "ivfflat" not in indexdef.lower(), index_name

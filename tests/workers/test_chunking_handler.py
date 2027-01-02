@@ -16,13 +16,24 @@ from memory_vault.content.chunking import (
     ChunkingSpec,
     RetryableChunkingError,
 )
+from memory_vault.content.embeddings import (
+    DEFAULT_EMBEDDING_SPEC,
+    DeterministicEmbeddingProvider,
+    EmbeddingPipelineConfig,
+)
 from memory_vault.content.extraction.types import ExtractionStatus, ExtractorType
+from memory_vault.models.chunk_embedding import ChunkEmbedding
+from memory_vault.models.chunk_embedding_set import ChunkEmbeddingSet
 from memory_vault.models.content_chunk import ContentChunk
 from memory_vault.models.content_chunk_set import ContentChunkSet
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import KnowledgeItem, KnowledgeSourceType
 from memory_vault.models.outbox_event import OutboxEvent, OutboxEventStatus
 from memory_vault.models.user import User
+from memory_vault.repositories.chunk_embeddings import (
+    ChunkEmbeddingRepository,
+    ChunkEmbeddingSetRepository,
+)
 from memory_vault.repositories.content_chunks import (
     ContentChunkRepository,
     ContentChunkSetRepository,
@@ -41,11 +52,18 @@ from memory_vault.services.content_chunking import (
     ContentChunkingService,
     build_chunking_requested_payload,
 )
+from memory_vault.services.content_embedding import (
+    EMBEDDING_REQUESTED_EVENT_TYPE,
+    EMBEDDINGS_COMPLETED_EVENT_TYPE,
+    build_embedding_requested_payload,
+)
 from memory_vault.services.outbox import OutboxService
 from memory_vault.workers.chunking_requested import (
     create_chunking_requested_handler,
 )
 from memory_vault.workers.content_chunked import create_content_chunked_handler
+from memory_vault.workers.embedding_requested import create_embedding_requested_handler
+from memory_vault.workers.embeddings_completed import create_embeddings_completed_handler
 from memory_vault.workers.outbox_worker import OutboxWorker
 
 SessionFactory = async_sessionmaker[AsyncSession]
@@ -194,6 +212,17 @@ class ChunkingHarness:
         async with self.session_factory() as session:
             return await ContentChunkRepository(session).list_for_set(chunk_set_id)
 
+    async def embedding_sets_for(
+        self,
+        chunk_set_id: uuid.UUID,
+    ) -> list[ChunkEmbeddingSet]:
+        async with self.session_factory() as session:
+            return await ChunkEmbeddingSetRepository(session).list_by_chunk_set(chunk_set_id)
+
+    async def embeddings_for(self, embedding_set_id: uuid.UUID) -> list[ChunkEmbedding]:
+        async with self.session_factory() as session:
+            return await ChunkEmbeddingRepository(session).list_for_set(embedding_set_id)
+
     async def events_for(
         self,
         event_type: str,
@@ -241,6 +270,17 @@ class ChunkingHarness:
                     aggregate_ids.extend(item_ids)
                     aggregate_ids.extend(extraction_ids)
                     aggregate_ids.extend(chunk_set_ids)
+                    if chunk_set_ids:
+                        embedding_set_ids = list(
+                            (
+                                await session.scalars(
+                                    select(ChunkEmbeddingSet.id).where(
+                                        ChunkEmbeddingSet.chunk_set_id.in_(chunk_set_ids)
+                                    )
+                                )
+                            ).all()
+                        )
+                        aggregate_ids.extend(embedding_set_ids)
             if aggregate_ids:
                 await session.execute(
                     delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(aggregate_ids))
@@ -272,10 +312,19 @@ def _worker(
     batch_size: int = 1,
 ) -> OutboxWorker:
     handlers = {
-        CHUNKING_REQUESTED_EVENT_TYPE: create_chunking_requested_handler(harness.session_factory)
+        CHUNKING_REQUESTED_EVENT_TYPE: create_chunking_requested_handler(
+            harness.session_factory,
+            embedding_spec=DEFAULT_EMBEDDING_SPEC,
+        )
     }
     if include_ack:
         handlers[CONTENT_CHUNKED_EVENT_TYPE] = create_content_chunked_handler()
+        handlers[EMBEDDING_REQUESTED_EVENT_TYPE] = create_embedding_requested_handler(
+            harness.session_factory,
+            provider=DeterministicEmbeddingProvider(DEFAULT_EMBEDDING_SPEC),
+            config=EmbeddingPipelineConfig(max_retries=0),
+        )
+        handlers[EMBEDDINGS_COMPLETED_EVENT_TYPE] = create_embeddings_completed_handler()
     return OutboxWorker(
         harness.session_factory,
         handlers=handlers,
@@ -330,7 +379,7 @@ async def test_worker_processes_chunking_then_completion_ack(
         aggregate_id=extraction.id,
         payload=_valid_payload(extraction),
     )
-    worker = _worker(chunking, include_ack=True)
+    worker = _worker(chunking, include_ack=True, batch_size=2)
 
     processed = await asyncio.wait_for(worker.run_once(), timeout=5)
 
@@ -361,13 +410,46 @@ async def test_worker_processes_chunking_then_completion_ack(
     assert completion.payload["chunk_set_id"] == str(chunk_set.id)
     assert completion.payload["chunk_count"] == chunk_set.chunk_count
 
+    embedding_events = await chunking.events_for(
+        EMBEDDING_REQUESTED_EVENT_TYPE,
+        chunk_set.id,
+    )
+    assert len(embedding_events) == 1
+    embedding_event = embedding_events[0]
+    assert embedding_event.aggregate_type == "content_chunk_set"
+    assert embedding_event.status == OutboxEventStatus.PENDING
+    assert embedding_event.payload == build_embedding_requested_payload(
+        chunk_set_id=chunk_set.id,
+        content_extraction_id=extraction.id,
+        knowledge_item_id=item.id,
+        chunk_count=chunk_set.chunk_count,
+        spec=DEFAULT_EMBEDDING_SPEC,
+    )
+
     processed_ack = await asyncio.wait_for(worker.run_once(), timeout=5)
-    assert processed_ack == 1
+    assert processed_ack == 2
     ack_after = await chunking.get_event(completion.id)
     assert ack_after is not None
     assert ack_after.status == OutboxEventStatus.PROCESSED
     assert ack_after.last_error is None
+    embedding_event_after = await chunking.get_event(embedding_event.id)
+    assert embedding_event_after is not None
+    assert embedding_event_after.status == OutboxEventStatus.PROCESSED
     assert len(await chunking.sets_for(extraction.id)) == 1
+
+    embedding_sets = await chunking.embedding_sets_for(chunk_set.id)
+    assert len(embedding_sets) == 1
+    assert embedding_sets[0].completed_at is not None
+    assert len(await chunking.embeddings_for(embedding_sets[0].id)) == chunk_set.chunk_count
+    embedding_completions = await chunking.events_for(
+        EMBEDDINGS_COMPLETED_EVENT_TYPE,
+        embedding_sets[0].id,
+    )
+    assert len(embedding_completions) == 1
+    assert await asyncio.wait_for(worker.run_once(), timeout=5) == 1
+    embedding_completion_after = await chunking.get_event(embedding_completions[0].id)
+    assert embedding_completion_after is not None
+    assert embedding_completion_after.status == OutboxEventStatus.PROCESSED
 
 
 @pytest.mark.parametrize(
@@ -803,7 +885,7 @@ async def test_tokenless_success_extraction_chunks_and_acks_with_zero_tokens(
         aggregate_id=extraction.id,
         payload=_valid_payload(extraction),
     )
-    worker = _worker(chunking, include_ack=True)
+    worker = _worker(chunking, include_ack=True, batch_size=2)
 
     assert await asyncio.wait_for(worker.run_once(), timeout=5) == 1
     request_after = await chunking.get_event(event.id)
@@ -827,11 +909,20 @@ async def test_tokenless_success_extraction_chunks_and_acks_with_zero_tokens(
     assert completion.payload["total_tokens"] == 0
     assert completion.payload["chunk_count"] == 1
 
-    assert await asyncio.wait_for(worker.run_once(), timeout=5) == 1
+    assert await asyncio.wait_for(worker.run_once(), timeout=5) == 2
     completion_after = await chunking.get_event(completion.id)
     assert completion_after is not None
     assert completion_after.status == OutboxEventStatus.PROCESSED
     assert completion_after.last_error is None
+    embedding_events = await chunking.events_for(
+        EMBEDDING_REQUESTED_EVENT_TYPE,
+        chunk_set.id,
+    )
+    assert len(embedding_events) == 1
+    assert embedding_events[0].status == OutboxEventStatus.PROCESSED
+    embedding_sets = await chunking.embedding_sets_for(chunk_set.id)
+    assert len(embedding_sets) == 1
+    assert len(await chunking.embeddings_for(embedding_sets[0].id)) == 1
 
 
 @pytest.mark.parametrize("bad_hash", ["A" * 64, "0" * 64])

@@ -345,3 +345,102 @@ async def test_prepare_storage_temp_dir_write_probe_failure(
 
 def test_prepare_storage_temp_dir_accepts_none() -> None:
     assert main_module._prepare_storage_temp_dir(None) is None
+
+
+async def test_lifespan_passes_embedding_runtime_to_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    captured: list[dict[str, Any]] = []
+    provider = SimpleNamespace(spec=SimpleNamespace())
+    config = SimpleNamespace()
+    calls: list[Settings] = []
+
+    def fake_runtime(settings: Settings) -> tuple[Any, Any]:
+        events.append("embedding_runtime_built")
+        calls.append(settings)
+        return provider, config
+
+    _patch_lifespan(
+        monkeypatch,
+        events,
+        _settings(),
+        handlers_captured=captured,
+    )
+    monkeypatch.setattr(main_module, "build_embedding_runtime", fake_runtime)
+    app = SimpleNamespace(state=SimpleNamespace())
+
+    async with lifespan(app):  # type: ignore[arg-type]
+        await asyncio.sleep(0)
+
+    assert len(calls) == 1
+    assert captured[0]["embedding_provider"] is provider
+    assert captured[0]["embedding_config"] is config
+    _assert_ordered(
+        events,
+        "storage_entered",
+        "ensure_bucket",
+        "embedding_runtime_built",
+        "handlers_created",
+        "worker_created",
+    )
+
+
+async def test_lifespan_embedding_config_error_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from memory_vault.content.embeddings import EmbeddingConfigurationError
+
+    events: list[str] = []
+    _patch_lifespan(monkeypatch, events, _settings())
+
+    def failing_runtime(settings: Settings) -> tuple[Any, Any]:
+        events.append("embedding_runtime_failed")
+        raise EmbeddingConfigurationError("bad embedding settings")
+
+    monkeypatch.setattr(main_module, "build_embedding_runtime", failing_runtime)
+    app = SimpleNamespace(state=SimpleNamespace())
+
+    with pytest.raises(EmbeddingConfigurationError, match="bad embedding settings"):
+        async with lifespan(app):  # type: ignore[arg-type]
+            raise AssertionError("lifespan must not yield after embedding config failure")
+
+    _assert_ordered(
+        events,
+        "bot_created",
+        "dispatcher_created",
+        "storage_entered",
+        "ensure_bucket",
+        "embedding_runtime_failed",
+        "bot_closed",
+        "storage_exited",
+        "engine_disposed",
+    )
+    assert "handlers_created" not in events
+    assert "worker_created" not in events
+
+
+async def test_lifespan_without_worker_does_not_build_embedding_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    called = False
+
+    def fake_runtime(settings: Settings) -> tuple[Any, Any]:
+        nonlocal called
+        called = True
+        return SimpleNamespace(), SimpleNamespace()
+
+    _patch_lifespan(
+        monkeypatch,
+        events,
+        _settings(outbox_worker_enabled=False),
+    )
+    monkeypatch.setattr(main_module, "build_embedding_runtime", fake_runtime)
+    app = SimpleNamespace(state=SimpleNamespace())
+
+    async with lifespan(app):  # type: ignore[arg-type]
+        await asyncio.sleep(0)
+
+    assert called is False
+    assert "handlers_created" not in events

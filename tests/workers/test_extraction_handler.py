@@ -19,6 +19,7 @@ from memory_vault.content.extraction import (
     TerminalExtractionError,
     TextExtractor,
 )
+from memory_vault.models.chunk_embedding_set import ChunkEmbeddingSet
 from memory_vault.models.content_chunk_set import ContentChunkSet
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import (
@@ -197,7 +198,23 @@ class ExtractionHarness:
                         )
                     ).all()
                 )
-                aggregate_ids = [*self.item_ids, *extraction_ids, *chunk_set_ids]
+                embedding_set_ids: list[uuid.UUID] = []
+                if chunk_set_ids:
+                    embedding_set_ids = list(
+                        (
+                            await session.scalars(
+                                select(ChunkEmbeddingSet.id).where(
+                                    ChunkEmbeddingSet.chunk_set_id.in_(chunk_set_ids)
+                                )
+                            )
+                        ).all()
+                    )
+                aggregate_ids = [
+                    *self.item_ids,
+                    *extraction_ids,
+                    *chunk_set_ids,
+                    *embedding_set_ids,
+                ]
                 await session.execute(
                     delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(aggregate_ids))
                 )

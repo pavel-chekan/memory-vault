@@ -18,6 +18,7 @@ from memory_vault.content.chunking import (
     ChunkingSpec,
     RetryableChunkingError,
 )
+from memory_vault.content.embeddings import DEFAULT_EMBEDDING_SPEC
 from memory_vault.content.extraction import (
     ExtractionStatus,
     ExtractorType,
@@ -58,6 +59,10 @@ from memory_vault.services.content_chunking import (
     ContentChunkingResult,
     ContentChunkingService,
     build_chunking_requested_payload,
+)
+from memory_vault.services.content_embedding import (
+    EMBEDDING_REQUESTED_EVENT_TYPE,
+    build_embedding_requested_payload,
 )
 from memory_vault.services.content_extraction import (
     ContentExtractionOutcome,
@@ -343,6 +348,23 @@ async def test_text_extraction_builds_set_chunks_and_completion_event(
             "config_hash": spec.config_hash,
         }
 
+        embedding_events = await _events_for(
+            session_factory,
+            event_type=EMBEDDING_REQUESTED_EVENT_TYPE,
+            aggregate_id=chunk_set.id,
+        )
+        assert len(embedding_events) == 1
+        embedding_event = embedding_events[0]
+        assert embedding_event.aggregate_type == CONTENT_CHUNK_SET_AGGREGATE_TYPE
+        assert embedding_event.status == OutboxEventStatus.PENDING
+        assert embedding_event.payload == build_embedding_requested_payload(
+            chunk_set_id=chunk_set.id,
+            content_extraction_id=extraction.id,
+            knowledge_item_id=item.id,
+            chunk_count=chunk_set.chunk_count,
+            spec=DEFAULT_EMBEDDING_SPEC,
+        )
+
         async with session_factory() as session:
             item_after = await session.get(KnowledgeItem, item.id)
             extraction_after = await session.get(ContentExtraction, extraction.id)
@@ -441,6 +463,12 @@ async def test_idempotent_repeat_returns_already_exists(
             )
             == 1
         )
+        embedding_events = await _events_for(
+            session_factory,
+            event_type=EMBEDDING_REQUESTED_EVENT_TYPE,
+            aggregate_id=first.chunk_set_id,
+        )
+        assert len(embedding_events) == 1
     finally:
         await _cleanup(session_factory, user_id=user_id)
 
@@ -683,6 +711,33 @@ async def test_completion_event_failure_rolls_back_set_and_chunks(
         assert await _sets_for(session_factory, extraction.id) == []
         async with session_factory() as session:
             assert await session.scalar(select(func.count()).select_from(ContentChunk)) == 0
+        assert await _events_for(session_factory, event_type=CONTENT_CHUNKED_EVENT_TYPE) == []
+        assert await _events_for(session_factory, event_type=EMBEDDING_REQUESTED_EVENT_TYPE) == []
+    finally:
+        await _cleanup(session_factory, user_id=user_id)
+
+
+async def test_embedding_request_event_failure_rolls_back_set_and_chunks(
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extraction, item, user_id = await _create_extraction(session_factory)
+    original_create = OutboxRepository.create
+
+    async def failing_event(self: OutboxRepository, **kwargs: Any) -> Any:
+        if kwargs["event_type"] == EMBEDDING_REQUESTED_EVENT_TYPE:
+            raise RuntimeError("embedding event insert failed")
+        return await original_create(self, **kwargs)
+
+    monkeypatch.setattr(OutboxRepository, "create", failing_event)
+    try:
+        with pytest.raises(RuntimeError, match="embedding event insert failed"):
+            await _chunk(session_factory, extraction.id, item.id, spec=_spec())
+        assert await _sets_for(session_factory, extraction.id) == []
+        async with session_factory() as session:
+            assert await session.scalar(select(func.count()).select_from(ContentChunk)) == 0
+        assert await _events_for(session_factory, event_type=CONTENT_CHUNKED_EVENT_TYPE) == []
+        assert await _events_for(session_factory, event_type=EMBEDDING_REQUESTED_EVENT_TYPE) == []
     finally:
         await _cleanup(session_factory, user_id=user_id)
 

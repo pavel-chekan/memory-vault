@@ -12,6 +12,7 @@ from fakes.storage import FakeObjectStorage
 from fakes.telegram import FakeTelegramFileDownloader
 from memory_vault.content import normalize
 from memory_vault.content.extraction import ExtractionStatus, ExtractorType
+from memory_vault.models.chunk_embedding_set import ChunkEmbeddingSet
 from memory_vault.models.content_chunk_set import ContentChunkSet
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import (
@@ -99,7 +100,24 @@ async def _cleanup(session_factory: Any, *, user_id: uuid.UUID) -> None:
             await session.execute(
                 delete(ContentExtraction).where(ContentExtraction.knowledge_item_id.in_(item_ids))
             )
-        aggregate_ids = [*item_ids, *source_file_ids, *extraction_ids, *chunk_set_ids]
+        embedding_set_ids: list[uuid.UUID] = []
+        if chunk_set_ids:
+            embedding_set_ids = list(
+                (
+                    await session.scalars(
+                        select(ChunkEmbeddingSet.id).where(
+                            ChunkEmbeddingSet.chunk_set_id.in_(chunk_set_ids)
+                        )
+                    )
+                ).all()
+            )
+        aggregate_ids = [
+            *item_ids,
+            *source_file_ids,
+            *extraction_ids,
+            *chunk_set_ids,
+            *embedding_set_ids,
+        ]
         if aggregate_ids:
             await session.execute(
                 delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(aggregate_ids))

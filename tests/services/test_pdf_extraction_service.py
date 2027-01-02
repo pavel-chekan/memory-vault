@@ -22,6 +22,7 @@ from memory_vault.content.extraction import (
     RetryableExtractionError,
 )
 from memory_vault.content.extraction import pdf as pdf_module
+from memory_vault.models.chunk_embedding_set import ChunkEmbeddingSet
 from memory_vault.models.content_chunk_set import ContentChunkSet
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import (
@@ -97,6 +98,17 @@ async def _cleanup(session_factory: SessionFactory, *, user_id: uuid.UUID) -> No
             )
             aggregate_ids.extend(extraction_ids)
             aggregate_ids.extend(chunk_set_ids)
+            if chunk_set_ids:
+                embedding_set_ids = list(
+                    (
+                        await session.scalars(
+                            select(ChunkEmbeddingSet.id).where(
+                                ChunkEmbeddingSet.chunk_set_id.in_(chunk_set_ids)
+                            )
+                        )
+                    ).all()
+                )
+                aggregate_ids.extend(embedding_set_ids)
         if aggregate_ids:
             await session.execute(
                 delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(aggregate_ids))

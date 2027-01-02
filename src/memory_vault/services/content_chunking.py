@@ -21,6 +21,7 @@ from memory_vault.content.chunking import (
     build_strategy,
     parse_pdf_page_spans,
 )
+from memory_vault.content.embeddings import DEFAULT_EMBEDDING_SPEC, EmbeddingSpec
 from memory_vault.content.extraction import ExtractionStatus, ExtractorType
 from memory_vault.models.content_chunk_set import ContentChunkSet
 from memory_vault.repositories.content_chunks import (
@@ -29,6 +30,10 @@ from memory_vault.repositories.content_chunks import (
 )
 from memory_vault.repositories.content_extractions import ContentExtractionRepository
 from memory_vault.repositories.outbox import OutboxRepository
+from memory_vault.services.content_embedding import (
+    EMBEDDING_REQUESTED_EVENT_TYPE,
+    build_embedding_requested_payload,
+)
 from memory_vault.services.outbox import PermanentOutboxError
 
 logger = logging.getLogger(__name__)
@@ -124,9 +129,11 @@ class ContentChunkingService:
         self,
         session: AsyncSession,
         spec: ChunkingSpec = CURRENT_CHUNKING_SPEC,
+        embedding_spec: EmbeddingSpec = DEFAULT_EMBEDDING_SPEC,
     ) -> None:
         self.session = session
         self.spec = spec
+        self.embedding_spec = embedding_spec
         self.extractions = ContentExtractionRepository(session)
         self.chunk_sets = ContentChunkSetRepository(session)
         self.chunks = ContentChunkRepository(session)
@@ -215,6 +222,18 @@ class ContentChunkingService:
                         chunk_count=chunk_set.chunk_count,
                         total_tokens=chunk_set.total_tokens,
                         spec=self.spec,
+                    ),
+                )
+                await self.outbox.create(
+                    event_type=EMBEDDING_REQUESTED_EVENT_TYPE,
+                    aggregate_type=CONTENT_CHUNK_SET_AGGREGATE_TYPE,
+                    aggregate_id=chunk_set.id,
+                    payload=build_embedding_requested_payload(
+                        chunk_set_id=chunk_set.id,
+                        content_extraction_id=snapshot.id,
+                        knowledge_item_id=snapshot.knowledge_item_id,
+                        chunk_count=chunk_set.chunk_count,
+                        spec=self.embedding_spec,
                     ),
                 )
                 return ContentChunkingResult(

@@ -21,6 +21,7 @@ from memory_vault.bot.dispatcher import create_dispatcher
 from memory_vault.bot.file_downloader import AiogramFileDownloader
 from memory_vault.config import get_settings
 from memory_vault.database import create_database_url, get_session
+from memory_vault.services.embedding_provider import build_embedding_runtime
 from memory_vault.storage.errors import StorageConfigurationError
 from memory_vault.storage.protocol import ObjectStorage
 from memory_vault.storage.s3 import create_object_storage
@@ -221,6 +222,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             if settings.storage_ensure_bucket:
                 await storage.ensure_bucket()
 
+            embedding_provider, embedding_config = build_embedding_runtime(settings)
+
             downloader = AiogramFileDownloader(
                 bot,
                 timeout_seconds=settings.telegram_download_timeout_seconds,
@@ -233,6 +236,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     telegram_downloader=downloader,
                     max_object_bytes=settings.storage_max_object_bytes,
                     temp_dir=temp_dir,
+                    embedding_provider=embedding_provider,
+                    embedding_config=embedding_config,
                 ),
                 batch_size=settings.outbox_batch_size,
                 lease_duration_seconds=settings.outbox_lease_duration_seconds,

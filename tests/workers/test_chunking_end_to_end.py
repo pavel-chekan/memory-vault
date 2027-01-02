@@ -13,7 +13,9 @@ from fakes.pdf import make_text_pdf
 from fakes.storage import FakeObjectStorage
 from fakes.telegram import FakeTelegramFileDownloader
 from memory_vault.content.chunking import CURRENT_CHUNKING_SPEC
+from memory_vault.content.embeddings import DEFAULT_EMBEDDING_SPEC
 from memory_vault.content.extraction import ExtractionStatus, ExtractorType
+from memory_vault.models.chunk_embedding_set import ChunkEmbeddingSet
 from memory_vault.models.content_chunk_set import ContentChunkSet
 from memory_vault.models.content_extraction import ContentExtraction
 from memory_vault.models.knowledge_item import (
@@ -37,6 +39,11 @@ from memory_vault.services.content_chunking import (
     CHUNKING_REQUESTED_EVENT_TYPE,
     CONTENT_CHUNKED_EVENT_TYPE,
     CONTENT_EXTRACTION_AGGREGATE_TYPE,
+)
+from memory_vault.services.content_embedding import (
+    EMBEDDING_REQUESTED_EVENT_TYPE,
+    EMBEDDINGS_COMPLETED_EVENT_TYPE,
+    build_embedding_requested_payload,
 )
 from memory_vault.services.content_extraction import EXTRACTION_REQUESTED_EVENT_TYPE
 from memory_vault.services.source_files import (
@@ -122,6 +129,17 @@ async def _cleanup(session_factory: Any, *, user_ids: list[uuid.UUID]) -> None:
             )
             aggregate_ids.extend(extraction_ids)
             aggregate_ids.extend(chunk_set_ids)
+            if chunk_set_ids:
+                embedding_set_ids = list(
+                    (
+                        await session.scalars(
+                            select(ChunkEmbeddingSet.id).where(
+                                ChunkEmbeddingSet.chunk_set_id.in_(chunk_set_ids)
+                            )
+                        )
+                    ).all()
+                )
+                aggregate_ids.extend(embedding_set_ids)
         source_ids = list(
             (
                 await session.scalars(select(SourceFile.id).where(SourceFile.user_id.in_(user_ids)))
@@ -149,7 +167,7 @@ def _worker(
             temp_dir=tmp_path,
         ),
         worker_id="chunking-e2e-worker",
-        batch_size=1,
+        batch_size=10,
         lease_duration_seconds=60,
         heartbeat_interval_seconds=0.05,
         max_attempts=3,
@@ -285,13 +303,64 @@ async def test_full_pdf_source_to_chunking_ack_end_to_end(
         assert completion.payload["chunk_count"] == chunk_set.chunk_count
         assert completion.payload["total_tokens"] == chunk_set.total_tokens
 
-        assert await asyncio.wait_for(worker.run_once(), timeout=10) == 1
+        async with session_factory() as session:
+            embedding_events = list(
+                (
+                    await session.scalars(
+                        select(OutboxEvent).where(
+                            OutboxEvent.event_type == EMBEDDING_REQUESTED_EVENT_TYPE,
+                            OutboxEvent.aggregate_id == chunk_set.id,
+                        )
+                    )
+                ).all()
+            )
+        assert len(embedding_events) == 1
+        embedding_event = embedding_events[0]
+        assert embedding_event.status == OutboxEventStatus.PENDING
+        assert embedding_event.payload == build_embedding_requested_payload(
+            chunk_set_id=chunk_set.id,
+            content_extraction_id=extraction.id,
+            knowledge_item_id=item.id,
+            chunk_count=chunk_set.chunk_count,
+            spec=DEFAULT_EMBEDDING_SPEC,
+        )
+
+        assert await asyncio.wait_for(worker.run_once(), timeout=10) == 2
         async with session_factory() as session:
             ack_after = await session.get(OutboxEvent, completion.id)
+            embedding_after = await session.get(OutboxEvent, embedding_event.id)
             item_after = await session.get(KnowledgeItem, item.id)
             extraction_after = await session.get(ContentExtraction, extraction.id)
         assert ack_after is not None
         assert ack_after.status == OutboxEventStatus.PROCESSED
+        assert embedding_after is not None
+        assert embedding_after.status == OutboxEventStatus.PROCESSED
+        async with session_factory() as session:
+            embedding_sets = list(
+                (
+                    await session.scalars(
+                        select(ChunkEmbeddingSet).where(
+                            ChunkEmbeddingSet.chunk_set_id == chunk_set.id
+                        )
+                    )
+                ).all()
+            )
+        assert len(embedding_sets) == 1
+        assert embedding_sets[0].completed_at is not None
+        assert await asyncio.wait_for(worker.run_once(), timeout=10) == 1
+        async with session_factory() as session:
+            embedding_completions = list(
+                (
+                    await session.scalars(
+                        select(OutboxEvent).where(
+                            OutboxEvent.event_type == EMBEDDINGS_COMPLETED_EVENT_TYPE,
+                            OutboxEvent.aggregate_id == embedding_sets[0].id,
+                        )
+                    )
+                ).all()
+            )
+        assert len(embedding_completions) == 1
+        assert embedding_completions[0].status == OutboxEventStatus.PROCESSED
         assert item_after is not None
         assert (item_after.content, item_after.content_hash, item_after.status) == item_snapshot
         assert extraction_after is not None
@@ -387,11 +456,12 @@ async def test_legacy_extraction_rebuild_then_worker_and_second_rebuild_noop(
     assert completion is not None
     assert completion.status == OutboxEventStatus.PENDING
 
-    assert await asyncio.wait_for(worker.run_once(), timeout=10) == 1
+    assert await asyncio.wait_for(worker.run_once(), timeout=10) == 2
     async with session_factory() as session:
         completion_after = await session.get(OutboxEvent, completion.id)
     assert completion_after is not None
     assert completion_after.status == OutboxEventStatus.PROCESSED
+    assert await asyncio.wait_for(worker.run_once(), timeout=10) == 1
 
     second_report = await enqueue_missing_chunking_requests(
         session_factory,

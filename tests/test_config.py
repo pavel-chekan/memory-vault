@@ -182,3 +182,119 @@ def test_storage_temp_dir_accepts_path_string() -> None:
     settings = _make_settings(storage_temp_dir="/var/tmp/memory-vault")
 
     assert settings.storage_temp_dir == Path("/var/tmp/memory-vault")
+
+
+def test_embedding_settings_defaults() -> None:
+    settings = _make_settings()
+
+    assert settings.embedding_provider == "deterministic"
+    assert settings.embedding_model is None
+    assert settings.embedding_dimensions is None
+    assert settings.embedding_model_revision is None
+    assert settings.embedding_model_quantization is None
+    assert settings.embedding_api_model is None
+    assert settings.embedding_api_base_url == "https://api.openai.com/v1"
+    assert settings.embedding_api_key is None
+    assert settings.embedding_query_instruction == "none"
+    assert settings.embedding_batch_size == 32
+    assert settings.embedding_max_concurrency == 1
+    assert settings.embedding_max_input_chars == 8000
+    assert settings.embedding_request_timeout_seconds == 30.0
+    assert settings.embedding_max_retries == 2
+    assert settings.embedding_retry_base_delay_seconds == 1.0
+    assert settings.embedding_retry_max_delay_seconds == 30.0
+
+
+def test_embedding_settings_accept_local_qwen_example() -> None:
+    settings = _make_settings(
+        embedding_provider="openai_compatible",
+        embedding_model="Qwen/Qwen3-Embedding-0.6B",
+        embedding_dimensions=1024,
+        embedding_model_revision="rev1",
+        embedding_model_quantization="f16",
+        embedding_api_base_url="http://localhost:8080/v1",
+        embedding_api_key=SecretStr("super-secret-value"),
+        embedding_query_instruction="qwen3-retrieval-v1",
+        embedding_batch_size=8,
+        embedding_request_timeout_seconds=120.0,
+        embedding_max_concurrency=1,
+        embedding_max_input_chars=8000,
+    )
+    assert settings.embedding_provider == "openai_compatible"
+    assert settings.embedding_model == "Qwen/Qwen3-Embedding-0.6B"
+    assert settings.embedding_dimensions == 1024
+    assert settings.embedding_api_key is not None
+    assert settings.embedding_api_key.get_secret_value() == "super-secret-value"
+    assert "super-secret-value" not in repr(settings)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("embedding_provider", ""),
+        ("embedding_provider", "x" * 65),
+        ("embedding_model", ""),
+        ("embedding_model", "x" * 129),
+        ("embedding_dimensions", 0),
+        ("embedding_dimensions", 16001),
+        ("embedding_model_revision", ""),
+        ("embedding_model_revision", "x" * 129),
+        ("embedding_model_quantization", ""),
+        ("embedding_model_quantization", "x" * 33),
+        ("embedding_api_model", ""),
+        ("embedding_api_model", "x" * 129),
+        ("embedding_query_instruction", ""),
+        ("embedding_batch_size", 0),
+        ("embedding_batch_size", 257),
+        ("embedding_max_concurrency", 0),
+        ("embedding_max_concurrency", 65),
+        ("embedding_max_input_chars", 0),
+        ("embedding_max_input_chars", 32001),
+        ("embedding_request_timeout_seconds", 0),
+        ("embedding_request_timeout_seconds", 601),
+        ("embedding_max_retries", -1),
+        ("embedding_max_retries", 6),
+        ("embedding_retry_base_delay_seconds", 0),
+        ("embedding_retry_base_delay_seconds", 61),
+        ("embedding_retry_max_delay_seconds", 0),
+        ("embedding_retry_max_delay_seconds", 301),
+    ],
+)
+def test_embedding_settings_reject_out_of_bounds(field: str, value: Any) -> None:
+    with pytest.raises(ValidationError):
+        _make_settings(**{field: value})
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["", "ftp://example.com", "not-a-url", "http://", "file:///tmp/x"],
+)
+def test_embedding_api_base_url_rejects_non_http_values(url: str) -> None:
+    with pytest.raises(ValidationError):
+        _make_settings(embedding_api_base_url=url)
+
+
+def test_embedding_api_base_url_rejects_invalid_port() -> None:
+    with pytest.raises(ValidationError):
+        _make_settings(embedding_api_base_url="http://localhost:notaport/v1")
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://localhost:8080/v1", "http://localhost/v1", "https://api.example.com/v1"],
+)
+def test_embedding_api_base_url_accepts_http_and_https(url: str) -> None:
+    assert _make_settings(embedding_api_base_url=url).embedding_api_base_url == url
+
+
+def test_embedding_retry_max_must_be_at_least_base() -> None:
+    with pytest.raises(ValidationError):
+        _make_settings(
+            embedding_retry_base_delay_seconds=10.0,
+            embedding_retry_max_delay_seconds=5.0,
+        )
+    settings = _make_settings(
+        embedding_retry_base_delay_seconds=5.0,
+        embedding_retry_max_delay_seconds=5.0,
+    )
+    assert settings.embedding_retry_max_delay_seconds == 5.0

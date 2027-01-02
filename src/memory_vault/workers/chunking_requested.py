@@ -7,6 +7,7 @@ import uuid
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from memory_vault.content.chunking import CHUNKING_SPECS, ChunkingSpec
+from memory_vault.content.embeddings import DEFAULT_EMBEDDING_SPEC, EmbeddingSpec
 from memory_vault.models.outbox_event import OutboxEvent
 from memory_vault.services.content_chunking import (
     CHUNKING_PAYLOAD_INVALID,
@@ -97,6 +98,7 @@ def create_chunking_requested_handler(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     spec: ChunkingSpec | None = None,
+    embedding_spec: EmbeddingSpec = DEFAULT_EMBEDDING_SPEC,
 ) -> OutboxEventHandler:
     async def handle_chunking_requested(event: OutboxEvent) -> None:
         content_extraction_id, knowledge_item_id, resolved, _payload = _validate_payload(event)
@@ -117,7 +119,11 @@ def create_chunking_requested_handler(
 
         assert resolved is not None
         async with session_factory(expire_on_commit=False) as session:
-            result = await ContentChunkingService(session, spec=resolved).chunk_extraction(
+            result = await ContentChunkingService(
+                session,
+                spec=resolved,
+                embedding_spec=embedding_spec,
+            ).chunk_extraction(
                 content_extraction_id,
                 knowledge_item_id=knowledge_item_id,
             )
